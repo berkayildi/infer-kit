@@ -1,0 +1,8 @@
+model:
+  name: resnet18
+  weights: IMAGENET1K_V1
+  device: cpu
+  top_k: 1
+server:
+  host: 0.0.0.0
+  port: 8000
