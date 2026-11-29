@@ -140,3 +140,10 @@ def test_shipped_config_matches_model_metrics():
     raw = yaml.safe_load((root / "configs" / "model.yaml").read_text())["model"]
     assert raw["image_size"] == metrics["image_size"]
     assert raw["labels"] == metrics["labels"]
+
+
+def test_load_config_rejects_bad_max_pending(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text("model:\n  name: resnet18\n  weights: null\nserver:\n  max_pending: 0\n")
+    with pytest.raises(ConfigError):
+        load_config(path)

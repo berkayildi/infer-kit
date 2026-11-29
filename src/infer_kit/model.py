@@ -1,8 +1,8 @@
 """Load the model and run image classification."""
 
 import io
-import threading
 import time
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 
 import torch
@@ -21,6 +21,10 @@ class InvalidImageError(ValueError):
 class Prediction:
     top_k: list[dict]
     inference_seconds: float
+
+
+class PredictorClosedError(RuntimeError):
+    """Raised when a prediction arrives after close()."""
 
 
 class ModelLoadError(RuntimeError):
@@ -73,8 +77,8 @@ class Predictor:
             self.model = models.get_model(config.name, weights=weights)
             self.labels = weights.meta["categories"] if weights else None
         self.model = self.model.eval().to(self.device)
-        # Parallel forward passes compete for the pod CPU and slow every request
-        self._forward_lock = threading.Lock()
+        # One inference thread: torch keeps ~33 MiB of buffers per thread that runs the model
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inference")
 
     def _label(self, index: int) -> str:
         return self.labels[index] if self.labels else f"class_{index}"
@@ -93,8 +97,22 @@ class Predictor:
 
     def predict(self, data: bytes) -> Prediction:
         """Return the top-k labels and the forward pass time for one encoded image."""
+        try:
+            return self._executor.submit(self._predict, data).result()
+        except CancelledError as exc:
+            raise PredictorClosedError("predictor is closed") from exc
+        except RuntimeError as exc:
+            if "after shutdown" in str(exc):
+                raise PredictorClosedError("predictor is closed") from exc
+            raise
+
+    def close(self) -> None:
+        """Stop the inference thread without waiting; queued predictions are cancelled."""
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+    def _predict(self, data: bytes) -> Prediction:
         batch = self.transform(self._decode(data)).unsqueeze(0).to(self.device)
-        with self._forward_lock, torch.inference_mode():
+        with torch.inference_mode():
             start = time.perf_counter()
             probs = torch.softmax(self.model(batch)[0], dim=0)
             elapsed = time.perf_counter() - start

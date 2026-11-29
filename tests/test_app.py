@@ -107,3 +107,45 @@ def test_body_limit_rejects_invalid_content_length():
 
     sent = _run_asgi(BodySizeLimit(_reading_app(), 100), [(b"content-length", b"abc")], [])
     assert sent[0]["status"] == 400
+
+
+def test_predict_returns_503_when_too_many_requests_wait(tmp_path, image_bytes):
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    from infer_kit.app import create_app
+    from infer_kit.config import load_config
+
+    path = tmp_path / "one.yaml"
+    path.write_text("model:\n  name: resnet18\n  weights: null\nserver:\n  max_pending: 1\n")
+    with TestClient(create_app(load_config(path))) as one_client:
+        predictor = one_client.app.state.predictor
+        entered, release = threading.Event(), threading.Event()
+        original = predictor.predict
+
+        def slow(data):
+            entered.set()
+            release.wait(5)
+            return original(data)
+
+        predictor.predict = slow
+        first = {}
+        files = {"file": ("cat.jpg", image_bytes, "image/jpeg")}
+        worker = threading.Thread(
+            target=lambda: first.update(r=one_client.post("/predict", files=files))
+        )
+        worker.start()
+        assert entered.wait(5)
+        second = one_client.post("/predict", files=files)
+        release.set()
+        worker.join(5)
+    assert second.status_code == 503
+    assert second.headers["retry-after"] == "1"
+    assert first["r"].status_code == 200
+
+
+def test_predict_returns_503_after_predictor_closed(client, image_bytes):
+    client.app.state.predictor.close()
+    response = client.post("/predict", files={"file": ("cat.jpg", image_bytes, "image/jpeg")})
+    assert response.status_code == 503
