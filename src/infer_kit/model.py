@@ -1,6 +1,7 @@
 """Load the model and run image classification."""
 
 import io
+import threading
 import time
 from dataclasses import dataclass
 
@@ -72,6 +73,8 @@ class Predictor:
             self.model = models.get_model(config.name, weights=weights)
             self.labels = weights.meta["categories"] if weights else None
         self.model = self.model.eval().to(self.device)
+        # Parallel forward passes compete for the pod CPU and slow every request
+        self._forward_lock = threading.Lock()
 
     def _label(self, index: int) -> str:
         return self.labels[index] if self.labels else f"class_{index}"
@@ -91,10 +94,10 @@ class Predictor:
     def predict(self, data: bytes) -> Prediction:
         """Return the top-k labels and the forward pass time for one encoded image."""
         batch = self.transform(self._decode(data)).unsqueeze(0).to(self.device)
-        start = time.perf_counter()
-        with torch.inference_mode():
+        with self._forward_lock, torch.inference_mode():
+            start = time.perf_counter()
             probs = torch.softmax(self.model(batch)[0], dim=0)
-        elapsed = time.perf_counter() - start
+            elapsed = time.perf_counter() - start
         scores, indices = torch.topk(probs, min(self.config.top_k, probs.numel()))
         top_k = [
             {"label": self._label(int(i)), "score": float(s)}

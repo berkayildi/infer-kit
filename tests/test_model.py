@@ -103,3 +103,29 @@ def test_predictor_reports_label_count_mismatch(checkpoint_path):
     )
     with pytest.raises(ModelLoadError):
         Predictor(config)
+
+
+def test_predict_runs_one_forward_pass_at_a_time(predictor, image_bytes):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    active, peak, guard = 0, 0, threading.Lock()
+    forward = predictor.model
+
+    def tracked(batch):
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.02)
+        try:
+            return forward(batch)
+        finally:
+            with guard:
+                active -= 1
+
+    predictor.model = tracked
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _: predictor.predict(image_bytes), range(8)))
+    assert peak == 1

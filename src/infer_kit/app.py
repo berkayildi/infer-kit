@@ -1,5 +1,6 @@
 """FastAPI application with predict, health and metrics endpoints."""
 
+import json
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -15,6 +16,67 @@ from infer_kit.model import InvalidImageError, Predictor
 logger = logging.getLogger("infer_kit")
 
 TRACKED_ENDPOINTS = {"/predict", "/health"}
+# Room for multipart boundaries and part headers on top of the file limit
+MULTIPART_OVERHEAD = 64 * 1024
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+class BodySizeLimit:
+    """Reject request bodies over a byte limit before form parsing spools them to disk."""
+
+    def __init__(self, app, limit: int):
+        self.app = app
+        self.limit = limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        length = dict(scope.get("headers") or []).get(b"content-length")
+        if length is not None:
+            try:
+                too_large = int(length) > self.limit
+            except ValueError:
+                await self._reject(send, 400, "invalid content-length")
+                return
+            if too_large:
+                await self._reject(send, 413, f"body exceeds {self.limit} bytes")
+                return
+
+        received, started = 0, False
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.limit:
+                    raise _BodyTooLarge
+            return message
+
+        async def tracked_send(message):
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _BodyTooLarge:
+            if not started:
+                await self._reject(send, 413, f"body exceeds {self.limit} bytes")
+
+    @staticmethod
+    async def _reject(send, status: int, detail: str) -> None:
+        body = json.dumps({"detail": detail}).encode()
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+        ]
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
 
 
 def create_app(config: Config) -> FastAPI:
@@ -34,6 +96,8 @@ def create_app(config: Config) -> FastAPI:
         yield
 
     app = FastAPI(title="infer-kit", lifespan=lifespan)
+    # Added first so it sits inside the metrics middleware and its 413s are counted
+    app.add_middleware(BodySizeLimit, limit=config.server.max_upload_bytes + MULTIPART_OVERHEAD)
 
     @app.middleware("http")
     async def record_metrics(request: Request, call_next):

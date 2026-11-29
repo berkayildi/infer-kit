@@ -51,3 +51,59 @@ def test_predict_rejects_oversized_upload(tmp_path, image_bytes):
 
 def test_metrics_exposes_runtime_collectors(client):
     assert "python_info" in client.get("/metrics").text
+
+
+def _run_asgi(app, headers, chunks):
+    import asyncio
+
+    messages = [{"type": "http.request", "body": c, "more_body": True} for c in chunks]
+    messages.append({"type": "http.request", "body": b"", "more_body": False})
+    sent = []
+
+    async def receive():
+        return messages.pop(0)
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/predict", "headers": headers}
+    asyncio.run(app(scope, receive, send))
+    return sent
+
+
+def _reading_app():
+    async def app(scope, receive, send):
+        while (await receive()).get("more_body"):
+            pass
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    return app
+
+
+def test_body_limit_rejects_large_content_length_before_reading():
+    from infer_kit.app import BodySizeLimit
+
+    sent = _run_asgi(BodySizeLimit(_reading_app(), 100), [(b"content-length", b"101")], [])
+    assert sent[0]["status"] == 413
+
+
+def test_body_limit_rejects_streamed_body_over_limit():
+    from infer_kit.app import BodySizeLimit
+
+    sent = _run_asgi(BodySizeLimit(_reading_app(), 100), [], [b"x" * 60, b"x" * 60])
+    assert sent[0]["status"] == 413
+
+
+def test_body_limit_passes_small_body():
+    from infer_kit.app import BodySizeLimit
+
+    sent = _run_asgi(BodySizeLimit(_reading_app(), 100), [(b"content-length", b"50")], [b"x" * 50])
+    assert sent[0]["status"] == 200
+
+
+def test_body_limit_rejects_invalid_content_length():
+    from infer_kit.app import BodySizeLimit
+
+    sent = _run_asgi(BodySizeLimit(_reading_app(), 100), [(b"content-length", b"abc")], [])
+    assert sent[0]["status"] == 400
