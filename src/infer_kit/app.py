@@ -24,7 +24,13 @@ def create_app(config: Config) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.predictor = Predictor(config.model)
-        logger.info("model loaded: %s weights=%s", config.model.name, config.model.weights)
+        logger.info(
+            "model loaded: %s weights=%s checkpoint=%s labels=%s",
+            config.model.name,
+            config.model.weights,
+            config.model.checkpoint,
+            config.model.labels,
+        )
         yield
 
     app = FastAPI(title="infer-kit", lifespan=lifespan)

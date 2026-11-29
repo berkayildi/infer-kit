@@ -68,3 +68,38 @@ def test_predict_applies_exif_orientation(predictor):
 
 def test_predict_reports_forward_pass_time(predictor, image_bytes):
     assert predictor.predict(image_bytes).inference_seconds > 0
+
+
+def test_predict_uses_checkpoint_labels(checkpoint_path, image_bytes):
+    predictor = Predictor(
+        ModelConfig(
+            name="resnet18",
+            weights=None,
+            checkpoint=str(checkpoint_path),
+            labels=("genuine", "forged"),
+            top_k=2,
+        )
+    )
+    result = predictor.predict(image_bytes)
+    assert {item["label"] for item in result.top_k} == {"genuine", "forged"}
+    assert sum(item["score"] for item in result.top_k) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_build_transform_keeps_full_image_when_image_size_is_set():
+    from PIL import Image
+
+    from infer_kit.model import build_transform
+
+    image = Image.new("RGB", (300, 150))
+    assert build_transform(ModelConfig(name="resnet18", image_size=64))(image).shape == (3, 64, 64)
+    assert build_transform(ModelConfig(name="resnet18"))(image).shape == (3, 224, 224)
+
+
+def test_predictor_reports_label_count_mismatch(checkpoint_path):
+    from infer_kit.model import ModelLoadError
+
+    config = ModelConfig(
+        name="resnet18", weights=None, checkpoint=str(checkpoint_path), labels=("a", "b", "c")
+    )
+    with pytest.raises(ModelLoadError):
+        Predictor(config)

@@ -1,8 +1,11 @@
 model:
   name: resnet18
-  weights: IMAGENET1K_V1
+  weights: null
+  checkpoint: ../models/sidtd_resnet18.pt
+  labels: [genuine, forged]
+  image_size: 384
   device: cpu
-  top_k: 1
+  top_k: 2
 server:
   host: 0.0.0.0
   port: 8000

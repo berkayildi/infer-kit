@@ -26,3 +26,13 @@ def image_bytes():
     buffer = io.BytesIO()
     Image.new("RGB", (64, 48), color=(200, 30, 30)).save(buffer, format="JPEG")
     return buffer.getvalue()
+
+
+@pytest.fixture
+def checkpoint_path(tmp_path):
+    import torch
+    from torchvision import models
+
+    path = tmp_path / "two_class.pt"
+    torch.save(models.get_model("resnet18", weights=None, num_classes=2).state_dict(), path)
+    return path

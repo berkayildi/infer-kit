@@ -1,4 +1,5 @@
 import pytest
+import yaml
 
 from infer_kit.config import ConfigError, load_config
 
@@ -42,6 +43,7 @@ def test_load_config_rejects_bad_top_k(tmp_path):
         "model:\n  name: resnet18\n  top_k: true\n",
         "model:\n  name: resnet18\n  weights: imagenet\n",
         "model:\n  name: resnet18\n  device: gpu\n",
+        "model:\n  name: resnet18\n  image_size: 0\n",
         "model:\n  name: resnet18\nserver:\n  max_upload_bytes: 0\n",
         "- model\n",
         "model: [resnet18]\n",
@@ -54,3 +56,87 @@ def test_load_config_rejects_invalid_values(tmp_path, body):
     path.write_text(body)
     with pytest.raises(ConfigError):
         load_config(path)
+
+
+def test_load_config_reads_checkpoint_and_labels(tmp_path, checkpoint_path):
+    path = tmp_path / "ok.yaml"
+    path.write_text(
+        f"model:\n  name: resnet18\n  weights: null\n  checkpoint: {checkpoint_path}\n"
+        "  labels: [genuine, forged]\n  top_k: 2\n"
+    )
+    config = load_config(path)
+    assert config.model.checkpoint == str(checkpoint_path)
+    assert config.model.labels == ("genuine", "forged")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "  labels: [genuine, forged]\n",
+        "  weights: IMAGENET1K_V1\n  labels: [genuine, forged]\n",
+        "  weights: null\n",
+        "  weights: null\n  labels: []\n",
+        "  weights: null\n  labels: [genuine, 3]\n",
+        "  weights: null\n  labels: genuine\n",
+        "  weights: null\n  labels: [genuine, forged]\n  top_k: 3\n",
+    ],
+)
+def test_load_config_rejects_invalid_checkpoint_settings(tmp_path, checkpoint_path, extra):
+    path = tmp_path / "bad.yaml"
+    path.write_text(f"model:\n  name: resnet18\n  checkpoint: {checkpoint_path}\n" + extra)
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_load_config_rejects_labels_without_checkpoint(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text("model:\n  name: resnet18\n  weights: null\n  labels: [genuine, forged]\n")
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_load_config_rejects_missing_checkpoint_file(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text(
+        f"model:\n  name: resnet18\n  weights: null\n  checkpoint: {tmp_path / 'none.pt'}\n"
+        "  labels: [genuine, forged]\n"
+    )
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_load_config_resolves_checkpoint_relative_to_config(tmp_path, checkpoint_path):
+    config_dir = tmp_path / "configs"
+    config_dir.mkdir()
+    path = config_dir / "model.yaml"
+    path.write_text(
+        f"model:\n  name: resnet18\n  weights: null\n  checkpoint: ../{checkpoint_path.name}\n"
+        "  labels: [genuine, forged]\n"
+    )
+    assert load_config(path).model.checkpoint == str(checkpoint_path)
+
+
+def test_load_config_accepts_null_labels(tmp_path):
+    path = tmp_path / "ok.yaml"
+    path.write_text("model:\n  name: resnet18\n  weights: null\n  labels: null\n")
+    assert load_config(path).model.labels is None
+
+
+def test_load_config_rejects_non_string_checkpoint(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text(
+        "model:\n  name: resnet18\n  weights: null\n  checkpoint: 123\n  labels: [a, b]\n"
+    )
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_shipped_config_matches_model_metrics():
+    import json
+    from pathlib import Path
+
+    root = Path(__file__).parents[1]
+    metrics = json.loads((root / "models" / "sidtd_resnet18.json").read_text())
+    raw = yaml.safe_load((root / "configs" / "model.yaml").read_text())["model"]
+    assert raw["image_size"] == metrics["image_size"]
+    assert raw["labels"] == metrics["labels"]

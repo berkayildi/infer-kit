@@ -16,13 +16,6 @@ RUN pip install -r requirements.lock \
     --index-url https://download.pytorch.org/whl/cpu \
     --extra-index-url https://pypi.org/simple
 
-# Download the weights that the config names, so the container needs no network at start
-COPY configs ./configs
-RUN python -c "import yaml; from torchvision import models; \
-m = yaml.safe_load(open('configs/model.yaml'))['model']; \
-w = m.get('weights', 'IMAGENET1K_V1'); \
-w and models.get_model_weights(m['name'])[w].get_state_dict(progress=False)"
-
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 RUN pip install --no-deps .
@@ -40,9 +33,11 @@ RUN groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app
 
 COPY --from=builder /opt/venv /opt/venv
-# Writable so a mounted config with other weights can download them at start
+# Writable so a mounted config with torchvision weights can download them at start
 COPY --from=builder --chown=10001:10001 /opt/torch /opt/torch
 COPY configs /app/configs
+# Run make fetch-model or make train before the build
+COPY models/sidtd_resnet18.pt /app/models/sidtd_resnet18.pt
 
 WORKDIR /app
 USER 10001:10001
