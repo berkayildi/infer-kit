@@ -9,6 +9,7 @@
 **/*.py[cod]
 **/*.pth
 **/*.pt
+!models/sidtd_resnet18.pt
 CLAUDE.local.md
 Dockerfile
 .dockerignore

@@ -22,15 +22,30 @@ class Prediction:
     inference_seconds: float
 
 
-_TRANSFORM = v2.Compose(
+class ModelLoadError(RuntimeError):
+    """Raised when a checkpoint does not load into the configured model."""
+
+
+def resize_transform(config: ModelConfig) -> v2.Compose:
+    """Return the uint8 resize step; image_size keeps the full image."""
+    if config.image_size:
+        resize = [v2.Resize((config.image_size, config.image_size), antialias=True)]
+    else:
+        resize = [v2.Resize(256, antialias=True), v2.CenterCrop(224)]
+    return v2.Compose([v2.ToImage(), *resize])
+
+
+NORMALIZE = v2.Compose(
     [
-        v2.ToImage(),
-        v2.Resize(256, antialias=True),
-        v2.CenterCrop(224),
         v2.ToDtype(torch.float32, scale=True),
         v2.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
     ]
 )
+
+
+def build_transform(config: ModelConfig) -> v2.Compose:
+    """Return the full preprocessing that the model expects."""
+    return v2.Compose([resize_transform(config), NORMALIZE])
 
 
 class Predictor:
@@ -39,9 +54,24 @@ class Predictor:
     def __init__(self, config: ModelConfig):
         self.config = config
         self.device = torch.device(config.device)
-        weights = models.get_model_weights(config.name)[config.weights] if config.weights else None
-        self.model = models.get_model(config.name, weights=weights).eval().to(self.device)
-        self.labels = weights.meta["categories"] if weights else None
+        self.transform = build_transform(config)
+        if config.checkpoint:
+            self.model = models.get_model(config.name, weights=None, num_classes=len(config.labels))
+            try:
+                state = torch.load(config.checkpoint, map_location="cpu", weights_only=True)
+                self.model.load_state_dict(state)
+            except (RuntimeError, OSError, ValueError) as exc:
+                raise ModelLoadError(
+                    f"cannot load {config.checkpoint} with {len(config.labels)} labels: {exc}"
+                ) from exc
+            self.labels = list(config.labels)
+        else:
+            weights = None
+            if config.weights:
+                weights = models.get_model_weights(config.name)[config.weights]
+            self.model = models.get_model(config.name, weights=weights)
+            self.labels = weights.meta["categories"] if weights else None
+        self.model = self.model.eval().to(self.device)
 
     def _label(self, index: int) -> str:
         return self.labels[index] if self.labels else f"class_{index}"
@@ -60,7 +90,7 @@ class Predictor:
 
     def predict(self, data: bytes) -> Prediction:
         """Return the top-k labels and the forward pass time for one encoded image."""
-        batch = _TRANSFORM(self._decode(data)).unsqueeze(0).to(self.device)
+        batch = self.transform(self._decode(data)).unsqueeze(0).to(self.device)
         start = time.perf_counter()
         with torch.inference_mode():
             probs = torch.softmax(self.model(batch)[0], dim=0)

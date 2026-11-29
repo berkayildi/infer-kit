@@ -1,0 +1,26 @@
+{
+  "model": "resnet18",
+  "labels": [
+    "genuine",
+    "forged"
+  ],
+  "image_size": 384,
+  "seed": 0,
+  "epochs": 20,
+  "best_epoch": 14,
+  "val_roc_auc": 1.0,
+  "test": {
+    "accuracy": 0.9718309640884399,
+    "roc_auc": 0.9998230088495575,
+    "true_forged": 107,
+    "false_forged": 0,
+    "true_genuine": 100,
+    "false_genuine": 6
+  },
+  "split_sizes": {
+    "train": 1801,
+    "val": 208,
+    "test": 213
+  },
+  "sha256": "efc5903f3ce98a2063bcad45f8e4900e0518a3257532ade718b1642f5cb94f1c"
+}

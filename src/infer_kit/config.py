@@ -1,5 +1,6 @@
 """Load and validate the service config file."""
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,6 +22,9 @@ class ModelConfig:
     device: str = "cpu"
     top_k: int = 1
     max_image_pixels: int = 25_000_000
+    checkpoint: str | None = None
+    labels: tuple[str, ...] | None = None
+    image_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -48,13 +52,36 @@ def _positive_int(value, key: str) -> None:
         raise ConfigError(f"{key} must be a positive integer")
 
 
+def _validate_checkpoint(model: ModelConfig) -> None:
+    if model.checkpoint is None:
+        if model.labels is not None:
+            raise ConfigError("model.labels needs model.checkpoint")
+        return
+    if model.weights is not None:
+        raise ConfigError("set model.weights to null when model.checkpoint is set")
+    if not isinstance(model.checkpoint, str) or not model.checkpoint:
+        raise ConfigError("model.checkpoint must be a file path")
+    if not Path(model.checkpoint).is_file():
+        raise ConfigError(f"checkpoint file not found: {model.checkpoint}")
+    labels = model.labels
+    if not labels or not all(isinstance(label, str) and label for label in labels):
+        raise ConfigError("model.labels must be a non-empty list of strings")
+
+
+def _num_classes(model: ModelConfig) -> int:
+    return len(model.labels) if model.labels else SUPPORTED_MODELS[model.name]
+
+
 def _validate_model(model: ModelConfig) -> None:
     if model.name not in SUPPORTED_MODELS:
         raise ConfigError(f"unsupported model: {model.name}")
     _positive_int(model.top_k, "model.top_k")
     _positive_int(model.max_image_pixels, "model.max_image_pixels")
-    if model.top_k > SUPPORTED_MODELS[model.name]:
-        raise ConfigError(f"model.top_k must be <= {SUPPORTED_MODELS[model.name]}")
+    if model.image_size is not None:
+        _positive_int(model.image_size, "model.image_size")
+    _validate_checkpoint(model)
+    if model.top_k > _num_classes(model):
+        raise ConfigError(f"model.top_k must be <= {_num_classes(model)}")
     if model.weights is not None:
         available = models.get_model_weights(model.name).__members__
         if model.weights not in available:
@@ -76,8 +103,17 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError(f"invalid YAML: {exc}") from exc
     if not isinstance(raw, dict):
         raise ConfigError("config root must be a mapping")
+    model_raw = _section(raw, "model")
+    if model_raw.get("labels") is not None:
+        if not isinstance(model_raw["labels"], list):
+            raise ConfigError("model.labels must be a list")
+        model_raw["labels"] = tuple(model_raw["labels"])
+    checkpoint = model_raw.get("checkpoint")
+    if isinstance(checkpoint, str) and checkpoint and not Path(checkpoint).is_absolute():
+        # Relative to the config file, so the service runs from any working directory
+        model_raw["checkpoint"] = os.path.normpath(path.parent / checkpoint)
     try:
-        model = ModelConfig(**_section(raw, "model"))
+        model = ModelConfig(**model_raw)
         server = ServerConfig(**_section(raw, "server"))
     except TypeError as exc:
         raise ConfigError(f"invalid config keys: {exc}") from exc
