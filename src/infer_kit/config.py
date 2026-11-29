@@ -32,6 +32,7 @@ class ServerConfig:
     host: str = "0.0.0.0"
     port: int = 8000
     max_upload_bytes: int = 10 * 1024 * 1024
+    max_pending: int = 8
 
 
 @dataclass(frozen=True)
@@ -119,4 +120,5 @@ def load_config(path: str | Path) -> Config:
         raise ConfigError(f"invalid config keys: {exc}") from exc
     _validate_model(model)
     _positive_int(server.max_upload_bytes, "server.max_upload_bytes")
+    _positive_int(server.max_pending, "server.max_pending")
     return Config(model=model, server=server)

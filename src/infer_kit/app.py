@@ -11,7 +11,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from infer_kit.config import Config
 from infer_kit.metrics import Metrics
-from infer_kit.model import InvalidImageError, Predictor
+from infer_kit.model import InvalidImageError, Predictor, PredictorClosedError
 
 logger = logging.getLogger("infer_kit")
 
@@ -94,8 +94,10 @@ def create_app(config: Config) -> FastAPI:
             config.model.labels,
         )
         yield
+        app.state.predictor.close()
 
     app = FastAPI(title="infer-kit", lifespan=lifespan)
+    pending = {"count": 0}
     # Added first so it sits inside the metrics middleware and its 413s are counted
     app.add_middleware(BodySizeLimit, limit=config.server.max_upload_bytes + MULTIPART_OVERHEAD)
 
@@ -120,6 +122,16 @@ def create_app(config: Config) -> FastAPI:
 
     @app.post("/predict")
     async def predict(file: UploadFile, request: Request) -> dict:
+        # Each waiting request holds its upload in memory, so cap how many wait
+        if pending["count"] >= config.server.max_pending:
+            raise HTTPException(status_code=503, detail="busy", headers={"Retry-After": "1"})
+        pending["count"] += 1
+        try:
+            return await _predict(file, request)
+        finally:
+            pending["count"] -= 1
+
+    async def _predict(file: UploadFile, request: Request) -> dict:
         limit = config.server.max_upload_bytes
         too_large = HTTPException(status_code=413, detail=f"upload exceeds {limit} bytes")
         if int(request.headers.get("content-length") or 0) > limit:
@@ -131,6 +143,8 @@ def create_app(config: Config) -> FastAPI:
             result = await run_in_threadpool(request.app.state.predictor.predict, data)
         except InvalidImageError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PredictorClosedError as exc:
+            raise HTTPException(status_code=503, detail="shutting down") from exc
         metrics.inference.observe(result.inference_seconds)
         return {
             "label": result.top_k[0]["label"],

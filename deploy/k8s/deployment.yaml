@@ -30,13 +30,14 @@ spec:
             # One torch thread per pod, so the 1 CPU limit does not throttle many threads
             - name: OMP_NUM_THREADS
               value: "1"
+          # Measured peak under load is 382 Mi with one inference thread; see docs/linux.md
           resources:
             requests:
               cpu: 500m
               memory: 512Mi
             limits:
               cpu: "1"
-              memory: 1Gi
+              memory: 512Mi
           startupProbe:
             httpGet:
               path: /health

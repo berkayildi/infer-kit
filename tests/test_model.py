@@ -6,7 +6,9 @@ from infer_kit.model import InvalidImageError, Predictor
 
 @pytest.fixture
 def predictor():
-    return Predictor(ModelConfig(name="resnet18", weights=None, device="cpu", top_k=2))
+    predictor = Predictor(ModelConfig(name="resnet18", weights=None, device="cpu", top_k=2))
+    yield predictor
+    predictor.close()
 
 
 def test_predict_returns_sorted_top_k(predictor, image_bytes):
@@ -42,6 +44,7 @@ def test_predict_rejects_image_above_pixel_limit(image_bytes):
     )
     with pytest.raises(InvalidImageError):
         predictor.predict(image_bytes)
+    predictor.close()
 
 
 def test_predict_rejects_decompression_bomb(predictor, monkeypatch):
@@ -81,6 +84,7 @@ def test_predict_uses_checkpoint_labels(checkpoint_path, image_bytes):
         )
     )
     result = predictor.predict(image_bytes)
+    predictor.close()
     assert {item["label"] for item in result.top_k} == {"genuine", "forged"}
     assert sum(item["score"] for item in result.top_k) == pytest.approx(1.0, abs=1e-5)
 
@@ -129,3 +133,52 @@ def test_predict_runs_one_forward_pass_at_a_time(predictor, image_bytes):
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(lambda _: predictor.predict(image_bytes), range(8)))
     assert peak == 1
+
+
+def test_predict_preprocesses_one_image_at_a_time(predictor, image_bytes):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    active, peak, guard = 0, 0, threading.Lock()
+    transform = predictor.transform
+
+    def tracked(image):
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.02)
+        try:
+            return transform(image)
+        finally:
+            with guard:
+                active -= 1
+
+    predictor.transform = tracked
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _: predictor.predict(image_bytes), range(8)))
+    assert peak == 1
+
+
+def test_predict_runs_every_request_on_one_thread(predictor, image_bytes):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    seen = set()
+    transform = predictor.transform
+
+    def tracked(image):
+        seen.add(threading.get_ident())
+        return transform(image)
+
+    predictor.transform = tracked
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _: predictor.predict(image_bytes), range(8)))
+    assert len(seen) == 1
+    assert threading.get_ident() not in seen
+
+
+def test_predict_raises_invalid_image_from_worker_thread(predictor):
+    with pytest.raises(InvalidImageError):
+        predictor.predict(b"not an image")
