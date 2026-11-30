@@ -1,0 +1,15 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: infer-kit
+  namespace: infer-kit
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: infer-kit
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      # Keep the app's endpoint label; without this Prometheus renames it to exported_endpoint
+      honorLabels: true

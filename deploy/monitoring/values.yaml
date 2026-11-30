@@ -1,0 +1,47 @@
+# kube-prometheus-stack values for the local kind cluster
+alertmanager:
+  enabled: false
+
+# kind runs these on the control-plane with localhost-only metrics ports
+kubeEtcd:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+prometheus:
+  prometheusSpec:
+    scrapeInterval: 15s
+    evaluationInterval: 15s
+    retention: 1d
+    # Select ServiceMonitors from every release, not only this chart
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    resources:
+      requests:
+        cpu: 100m
+        memory: 400Mi
+      limits:
+        memory: 1Gi
+
+grafana:
+  # Local cluster only; never reuse this password
+  adminPassword: infer-kit
+  service:
+    type: NodePort
+    nodePort: 30030
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL
+
+prometheus-node-exporter:
+  # Docker Desktop mounts / as private; the shared root mount fails there
+  hostRootFsMount:
+    enabled: false
