@@ -6,4 +6,11 @@ nodes:
       # NodePort of the infer-kit Service, reachable on localhost:8080
       - containerPort: 30080
         hostPort: 8080
+        # Bind to loopback only; the default 0.0.0.0 opens the port to the network
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+      # Grafana NodePort, reachable on localhost:3000
+      - containerPort: 30030
+        hostPort: 3000
+        listenAddress: "127.0.0.1"
         protocol: TCP

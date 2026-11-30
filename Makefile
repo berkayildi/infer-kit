@@ -1,4 +1,4 @@
-.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run cluster-up cluster-down k8s-deploy load-test clean
+.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run cluster-up cluster-down k8s-deploy monitoring-up load-test clean
 
 VENV := .venv
 BIN := $(VENV)/bin
@@ -8,6 +8,7 @@ MODEL_TAG ?= model-sidtd-v1
 CLUSTER ?= infer-kit
 KUBE_CONTEXT := kind-$(CLUSTER)
 METRICS_SERVER_CHART := 3.14.0
+KPS_CHART := 94.2.2
 # Must match server.port in the config
 PORT ?= 8000
 
@@ -72,6 +73,18 @@ k8s-deploy: docker-build
 		| kubectl --context $(KUBE_CONTEXT) apply -f -
 	kubectl --context $(KUBE_CONTEXT) -n infer-kit rollout restart deployment/infer-kit
 	kubectl --context $(KUBE_CONTEXT) -n infer-kit rollout status deployment/infer-kit --timeout=180s
+
+# Prometheus, Grafana (localhost:3000, admin / infer-kit), node exporter and the infer-kit dashboard
+monitoring-up:
+	@docker port $(CLUSTER)-control-plane 30030 >/dev/null 2>&1 \
+		|| { echo "Cluster has no Grafana port; run: make cluster-down cluster-up"; exit 1; }
+	helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
+	helm upgrade --install monitoring prometheus-community/kube-prometheus-stack --version $(KPS_CHART) \
+		--kube-context $(KUBE_CONTEXT) --namespace monitoring --create-namespace \
+		-f deploy/monitoring/values.yaml --wait --timeout 10m
+	kubectl --context $(KUBE_CONTEXT) create namespace infer-kit --dry-run=client -o yaml \
+		| kubectl --context $(KUBE_CONTEXT) apply -f -
+	kubectl --context $(KUBE_CONTEXT) apply -k deploy/monitoring
 
 load-test:
 	k6 run loadtest/predict.js
