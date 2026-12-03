@@ -1,9 +1,9 @@
 {
+  "vus": 4,
+  "duration": "60s",
   "max_p95_increase": 0.2,
   "max_rps_decrease": 0.15,
   "max_error_rate": 0.01,
-  "vus": 4,
-  "duration": "60s",
-  "p95_ms": 390.2,
-  "rps": 11.43
+  "max_p95_ms": 1600,
+  "min_rps": 2.7
 }

@@ -1,4 +1,4 @@
-"""Compares the median of k6 runs with a stored baseline and fails on a regression."""
+"""Compares k6 runs of a head image with runs of a base image on the same host."""
 
 import argparse
 import json
@@ -7,8 +7,15 @@ import statistics
 import sys
 from pathlib import Path
 
-DEFAULT_LIMITS = {"max_p95_increase": 0.2, "max_rps_decrease": 0.15, "max_error_rate": 0.01}
-REQUIRED = ("vus", "duration", "p95_ms", "rps", *DEFAULT_LIMITS)
+REQUIRED = (
+    "vus",
+    "duration",
+    "max_p95_increase",
+    "max_rps_decrease",
+    "max_error_rate",
+    "max_p95_ms",
+    "min_rps",
+)
 
 
 def summarize(path: Path) -> dict:
@@ -33,105 +40,102 @@ def median(runs: list[dict]) -> dict:
     }
 
 
-def limits(baseline: dict) -> tuple[float, float]:
+def limits(base: dict, config: dict) -> tuple[float, float]:
     """Returns the highest allowed p95 and the lowest allowed throughput."""
     return (
-        baseline["p95_ms"] * (1 + baseline["max_p95_increase"]),
-        baseline["rps"] * (1 - baseline["max_rps_decrease"]),
+        base["p95_ms"] * (1 + config["max_p95_increase"]),
+        base["rps"] * (1 - config["max_rps_decrease"]),
     )
 
 
-def compare(result: dict, baseline: dict) -> list[str]:
-    """Returns one message per failed limit."""
-    max_p95, min_rps = limits(baseline)
+def compare(head: dict, base: dict, config: dict) -> list[str]:
+    """Returns one message per failed limit; the fixed floor stops small slowdowns that add up."""
+    max_p95, min_rps = limits(base, config)
     failures = []
-    if result["p95_ms"] > max_p95:
-        failures.append(f"p95_ms {result['p95_ms']:.0f} > limit {max_p95:.0f}")
-    if result["rps"] < min_rps:
-        failures.append(f"rps {result['rps']:.2f} < limit {min_rps:.2f}")
-    if result["error_rate"] > baseline["max_error_rate"]:
-        failures.append(
-            f"error_rate {result['error_rate']:.4f} > limit {baseline['max_error_rate']}"
-        )
-    if result["label_fails"] > 0:
-        failures.append(f"label_fails {result['label_fails']} > 0")
+    if head["p95_ms"] > max_p95:
+        failures.append(f"p95_ms {head['p95_ms']:.0f} > limit {max_p95:.0f}")
+    if head["rps"] < min_rps:
+        failures.append(f"rps {head['rps']:.2f} < limit {min_rps:.2f}")
+    if head["p95_ms"] > config["max_p95_ms"]:
+        failures.append(f"p95_ms {head['p95_ms']:.0f} > floor {config['max_p95_ms']}")
+    if head["rps"] < config["min_rps"]:
+        failures.append(f"rps {head['rps']:.2f} < floor {config['min_rps']}")
+    if head["error_rate"] > config["max_error_rate"]:
+        failures.append(f"error_rate {head['error_rate']:.4f} > limit {config['max_error_rate']}")
+    if head["label_fails"] > 0:
+        failures.append(f"label_fails {head['label_fails']} > 0")
     return failures
 
 
-def report(runs: list[dict], result: dict, baseline: dict | None, failures: list[str]) -> str:
-    """Formats the runs, the median and the limits as a markdown table."""
+def report(results: dict[str, list[dict]], config: dict, failures: list[str]) -> str:
+    """Formats the runs, the medians and the limits as a markdown table."""
     lines = ["| Run | p95 ms | req/s | errors |", "| --- | ---: | ---: | ---: |"]
-    rows = [(f"run {i}", run) for i, run in enumerate(runs, 1)] + [("median", result)]
-    for name, row in rows:
-        lines.append(
-            f"| {name} | {row['p95_ms']:.0f} | {row['rps']:.2f} | {row['error_rate']:.4f} |"
-        )
-    if baseline:
-        max_p95, min_rps = limits(baseline)
-        max_errors = baseline["max_error_rate"]
-        lines.append(f"| baseline | {baseline['p95_ms']:.0f} | {baseline['rps']:.2f} | |")
-        lines.append(f"| limit | <= {max_p95:.0f} | >= {min_rps:.2f} | <= {max_errors} |")
+    for name, runs in results.items():
+        rows = [(f"{name} run {i}", run) for i, run in enumerate(runs, 1)]
+        for label, row in [*rows, (f"{name} median", median(runs))]:
+            lines.append(
+                f"| {label} | {row['p95_ms']:.0f} | {row['rps']:.2f} | {row['error_rate']:.4f} |"
+            )
+    max_p95, min_rps = limits(median(results["base"]), config)
+    max_errors = config["max_error_rate"]
+    lines.append(f"| head limit | <= {max_p95:.0f} | >= {min_rps:.2f} | <= {max_errors} |")
+    lines.append(f"| head floor | <= {config['max_p95_ms']} | >= {config['min_rps']} | |")
     verdict = "FAIL: " + "; ".join(failures) if failures else "PASS"
     return "\n".join(lines) + f"\n\n**{verdict}**\n"
 
 
-def load_baseline(path: Path) -> tuple[dict | None, str | None]:
-    """Reads the baseline; returns an error message when it is missing or incomplete."""
-    if not path.exists():
-        return None, f"no baseline at {path}; run make baseline on the CI runner type"
-    baseline = json.loads(path.read_text())
-    missing = [key for key in REQUIRED if key not in baseline]
+def load_config(path: Path, vus: int, duration: str) -> tuple[dict | None, str | None]:
+    """Reads the gate limits; returns an error when keys are missing or the load differs."""
+    if not path.is_file():
+        return None, f"no gate config at {path}"
+    config = json.loads(path.read_text())
+    missing = [key for key in REQUIRED if key not in config]
     if missing:
-        return None, f"baseline {path} has no {', '.join(missing)}"
-    return baseline, None
+        return None, f"gate config {path} has no {', '.join(missing)}"
+    if (config["vus"], config["duration"]) != (vus, duration):
+        return None, (
+            f"load {vus} VUs {duration} differs from {path}: "
+            f"{config['vus']} VUs {config['duration']}"
+        )
+    return config, None
 
 
 def run_number(path: Path) -> int:
     """Sorts run-10.json after run-9.json."""
-    match = re.search(r"(\d+)\D*$", path.name)
+    match = re.search(r"(\d+)\D*$", Path(path).name)
     return int(match.group(1)) if match else 0
+
+
+def read_runs(paths: list[Path]) -> list[dict]:
+    """Reads the k6 summaries in run order."""
+    missing = [str(path) for path in paths if not path.is_file()]
+    if missing:
+        sys.exit(f"No k6 summary at {', '.join(missing)}")
+    return [summarize(path) for path in sorted(paths, key=run_number)]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--config", type=Path, required=True, help="Load and limits")
     parser.add_argument("--vus", type=int, required=True, help="k6 VUs of the runs")
     parser.add_argument("--duration", required=True, help="k6 duration of each run")
     parser.add_argument("--markdown", type=Path, help="Appends the report to this file")
-    parser.add_argument(
-        "--write-baseline", action="store_true", help="Stores the median as the new baseline"
-    )
-    parser.add_argument("summaries", nargs="+", type=Path)
+    parser.add_argument("--base", nargs="+", type=Path, required=True, help="Base image runs")
+    parser.add_argument("--head", nargs="+", type=Path, required=True, help="Head image runs")
     args = parser.parse_args(argv)
 
-    missing = [str(path) for path in args.summaries if not path.is_file()]
-    if missing:
-        sys.exit(f"No k6 summary at {', '.join(missing)}")
-    runs = [summarize(path) for path in sorted(args.summaries, key=run_number)]
-    result = median(runs)
-
-    if args.write_baseline:
-        old = json.loads(args.baseline.read_text()) if args.baseline.exists() else {}
-        baseline = {**DEFAULT_LIMITS, **old, "vus": args.vus, "duration": args.duration}
-        baseline.update(p95_ms=round(result["p95_ms"], 1), rps=round(result["rps"], 2))
-        args.baseline.write_text(json.dumps(baseline, indent=2) + "\n")
-        print(f"Wrote {args.baseline}: p95 {baseline['p95_ms']} ms, {baseline['rps']} req/s")
-        return 0
-
-    baseline, error = load_baseline(args.baseline)
-    if baseline and (baseline["vus"], baseline["duration"]) != (args.vus, args.duration):
-        error = (
-            f"load {args.vus} VUs {args.duration} differs from baseline "
-            f"{baseline['vus']} VUs {baseline['duration']}"
-        )
-        baseline = None
-    failures = [error] if error else compare(result, baseline)
-    text = report(runs, result, baseline, failures)
+    results = {"base": read_runs(args.base), "head": read_runs(args.head)}
+    config, error = load_config(args.config, args.vus, args.duration)
+    if error:
+        text = f"**FAIL: {error}**\n"
+    else:
+        failures = compare(median(results["head"]), median(results["base"]), config)
+        text = report(results, config, failures)
     print(text)
     if args.markdown:
         with args.markdown.open("a") as out:
             out.write("## Performance gate\n\n" + text)
-    return 1 if failures else 0
+    return 1 if "**FAIL" in text else 0
 
 
 if __name__ == "__main__":
