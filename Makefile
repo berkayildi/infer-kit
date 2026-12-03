@@ -1,14 +1,16 @@
-.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run cluster-up cluster-down k8s-deploy monitoring-up load-test clean
+.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run cluster-up cluster-down k8s-deploy monitoring-up ray-up ray-deploy load-test clean
 
 VENV := .venv
 BIN := $(VENV)/bin
 IMAGE ?= infer-kit:dev
+RAY_IMAGE ?= infer-kit-ray:dev
 MODEL := models/sidtd_resnet18
 MODEL_TAG ?= model-sidtd-v1
 CLUSTER ?= infer-kit
 KUBE_CONTEXT := kind-$(CLUSTER)
 METRICS_SERVER_CHART := 3.14.0
 KPS_CHART := 94.2.2
+KUBERAY_CHART := 1.8.0
 # Must match server.port in the config
 PORT ?= 8000
 
@@ -85,6 +87,39 @@ monitoring-up:
 	kubectl --context $(KUBE_CONTEXT) create namespace infer-kit --dry-run=client -o yaml \
 		| kubectl --context $(KUBE_CONTEXT) apply -f -
 	kubectl --context $(KUBE_CONTEXT) apply -k deploy/monitoring
+
+# KubeRay operator; it owns the RayService CRD
+ray-up:
+	helm repo add kuberay https://ray-project.github.io/kuberay-helm/ --force-update
+	helm upgrade --install kuberay-operator kuberay/kuberay-operator --version $(KUBERAY_CHART) \
+		--kube-context $(KUBE_CONTEXT) --namespace kuberay --create-namespace --wait
+
+# Ray Serve on localhost:8081; the plain Deployment stays on localhost:8080
+# Tags the image by its ID, so each new build changes the RayService and KubeRay rolls it out
+# A rollout runs two Ray clusters (~2.3 GiB each) until the old one is deleted; wait between runs
+ray-deploy:
+	@docker port $(CLUSTER)-control-plane 30081 >/dev/null 2>&1 \
+		|| { echo "Cluster has no Ray Serve port; run: make cluster-down cluster-up"; exit 1; }
+	python3 scripts/verify_model.py $(MODEL).json $(MODEL).pt
+	docker build -f Dockerfile.ray -t $(RAY_IMAGE) .
+	kubectl --context $(KUBE_CONTEXT) create namespace infer-kit --dry-run=client -o yaml \
+		| kubectl --context $(KUBE_CONTEXT) apply -f -
+	# One shell, so the tag comes from the image just built
+	set -e; \
+	tag=infer-kit-ray:$$(docker inspect --format '{{.Id}}' $(RAY_IMAGE) | cut -c8-19); \
+	docker tag $(RAY_IMAGE) $$tag; \
+	kind load docker-image $$tag --name $(CLUSTER); \
+	sed "s|image: infer-kit-ray:dev|image: $$tag|" deploy/ray/rayservice.yaml \
+		| kubectl --context $(KUBE_CONTEXT) apply -f -; \
+	gen=$$(kubectl --context $(KUBE_CONTEXT) -n infer-kit get rayservice/infer-kit-ray \
+		-o jsonpath='{.metadata.generation}'); \
+	kubectl --context $(KUBE_CONTEXT) -n infer-kit wait rayservice/infer-kit-ray \
+		--for=jsonpath='{.status.observedGeneration}'=$$gen --timeout=60s
+	# Ready alone passes while the old cluster still serves, so wait for the upgrade too
+	kubectl --context $(KUBE_CONTEXT) -n infer-kit wait rayservice/infer-kit-ray \
+		--for=condition=UpgradeInProgress=false --timeout=600s
+	kubectl --context $(KUBE_CONTEXT) -n infer-kit wait rayservice/infer-kit-ray \
+		--for=condition=Ready --timeout=600s
 
 load-test:
 	k6 run loadtest/predict.js

@@ -22,7 +22,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Must match the rayproject/ray base image in Dockerfile.ray
+ray = ["ray[serve]==2.60.1"]
 dev = [
+    "infer-kit[ray]",
     "pytest>=8.0",
     "httpx>=0.27",
     "ruff>=0.6",

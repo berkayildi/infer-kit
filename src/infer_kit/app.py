@@ -134,7 +134,8 @@ def create_app(config: Config) -> FastAPI:
     async def _predict(file: UploadFile, request: Request) -> dict:
         limit = config.server.max_upload_bytes
         too_large = HTTPException(status_code=413, detail=f"upload exceeds {limit} bytes")
-        if int(request.headers.get("content-length") or 0) > limit:
+        # Content-Length counts the whole multipart body, not only the file
+        if int(request.headers.get("content-length") or 0) > limit + MULTIPART_OVERHEAD:
             raise too_large
         data = await file.read(limit + 1)
         if len(data) > limit:
@@ -146,12 +147,7 @@ def create_app(config: Config) -> FastAPI:
         except PredictorClosedError as exc:
             raise HTTPException(status_code=503, detail="shutting down") from exc
         metrics.inference.observe(result.inference_seconds)
-        return {
-            "label": result.top_k[0]["label"],
-            "score": result.top_k[0]["score"],
-            "top_k": result.top_k,
-            "inference_ms": round(result.inference_seconds * 1000, 3),
-        }
+        return result.as_response()
 
     @app.get("/metrics")
     async def metrics_endpoint() -> Response:

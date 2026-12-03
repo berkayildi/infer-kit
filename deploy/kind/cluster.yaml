@@ -14,3 +14,8 @@ nodes:
         hostPort: 3000
         listenAddress: "127.0.0.1"
         protocol: TCP
+      # Ray Serve NodePort, reachable on localhost:8081
+      - containerPort: 30081
+        hostPort: 8081
+        listenAddress: "127.0.0.1"
+        protocol: TCP

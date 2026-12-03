@@ -1,0 +1,99 @@
+apiVersion: ray.io/v1
+kind: RayService
+metadata:
+  name: infer-kit-ray
+  namespace: infer-kit
+spec:
+  serveConfigV2: |
+    applications:
+      - name: infer-kit
+        import_path: infer_kit.serve_app:build
+        route_prefix: /
+        args:
+          config: /app/configs/model.yaml
+        deployments:
+          - name: InferKit
+            num_replicas: 1
+            # Above server.max_pending, so the app returns 503 past 8 as the plain service does
+            max_ongoing_requests: 16
+            ray_actor_options:
+              num_cpus: 1
+  # NodePort so k6 on the host reaches Ray Serve on localhost:8081
+  serveService:
+    metadata:
+      name: infer-kit-ray-serve
+    spec:
+      type: NodePort
+      ports:
+        - name: serve
+          port: 8000
+          targetPort: 8000
+          nodePort: 30081
+  rayClusterConfig:
+    rayVersion: "2.60.1"
+    headGroupSpec:
+      # No CPUs on the head, so Serve replicas run only on workers
+      rayStartParams:
+        num-cpus: "0"
+      template:
+        spec:
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: ray-head
+              image: infer-kit-ray:dev
+              imagePullPolicy: Never
+              ports:
+                - name: gcs
+                  containerPort: 6379
+                - name: dashboard
+                  containerPort: 8265
+                - name: serve
+                  containerPort: 8000
+              resources:
+                requests:
+                  cpu: 500m
+                  memory: 1Gi
+                limits:
+                  cpu: "1"
+                  memory: 2Gi
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: [ALL]
+    workerGroupSpecs:
+      - groupName: cpu
+        replicas: 1
+        minReplicas: 1
+        maxReplicas: 1
+        rayStartParams: {}
+        template:
+          spec:
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 1000
+              seccompProfile:
+                type: RuntimeDefault
+            containers:
+              - name: ray-worker
+                image: infer-kit-ray:dev
+                imagePullPolicy: Never
+                env:
+                  # One torch thread per replica, as in the plain Deployment
+                  - name: OMP_NUM_THREADS
+                    value: "1"
+                # One CPU as in a plain pod; memory is higher for the raylet, measured ~900Mi
+                resources:
+                  requests:
+                    cpu: "1"
+                    memory: 1Gi
+                  limits:
+                    cpu: "1"
+                    memory: 2Gi
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
