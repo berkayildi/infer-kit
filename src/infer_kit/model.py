@@ -121,6 +121,8 @@ class Predictor:
 
     def _predict(self, data: bytes) -> Prediction:
         batch = self.transform(self._decode(data)).unsqueeze(0).to(self.device)
+        # Gate test only: a slow release; this branch must not merge
+        time.sleep(0.15)
         with torch.inference_mode():
             start = time.perf_counter()
             probs = torch.softmax(self.model(batch)[0], dim=0)
