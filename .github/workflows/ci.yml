@@ -59,6 +59,13 @@ jobs:
         with:
           k6-version: 2.4.0
 
+      # kind load writes each 1.5 GB image to a tar; two different images fill the default disk
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       # Ray needs about 2.3 GiB more and a 4.5 GB image; the e2e test covers the plain Deployment
       - name: Start the stack
         run: make up RAY=false
