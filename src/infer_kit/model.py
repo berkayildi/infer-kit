@@ -22,6 +22,15 @@ class Prediction:
     top_k: list[dict]
     inference_seconds: float
 
+    def as_response(self) -> dict:
+        """Return the JSON body that /predict sends."""
+        return {
+            "label": self.top_k[0]["label"],
+            "score": self.top_k[0]["score"],
+            "top_k": self.top_k,
+            "inference_ms": round(self.inference_seconds * 1000, 3),
+        }
+
 
 class PredictorClosedError(RuntimeError):
     """Raised when a prediction arrives after close()."""

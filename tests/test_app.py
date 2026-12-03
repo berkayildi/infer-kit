@@ -49,6 +49,24 @@ def test_predict_rejects_oversized_upload(tmp_path, image_bytes):
     assert response.status_code == 413
 
 
+def test_predict_accepts_upload_at_limit(tmp_path, image_bytes):
+    from fastapi.testclient import TestClient
+
+    from infer_kit.app import create_app
+    from infer_kit.config import load_config
+
+    path = tmp_path / "exact.yaml"
+    path.write_text(
+        "model:\n  name: resnet18\n  weights: null\n"
+        f"server:\n  max_upload_bytes: {len(image_bytes)}\n"
+    )
+    with TestClient(create_app(load_config(path))) as exact_client:
+        response = exact_client.post(
+            "/predict", files={"file": ("cat.jpg", image_bytes, "image/jpeg")}
+        )
+    assert response.status_code == 200
+
+
 def test_metrics_exposes_runtime_collectors(client):
     assert "python_info" in client.get("/metrics").text
 

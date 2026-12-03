@@ -12,6 +12,7 @@
 !models/sidtd_resnet18.pt
 CLAUDE.local.md
 Dockerfile
+Dockerfile.ray
 .dockerignore
 docs
 tests
