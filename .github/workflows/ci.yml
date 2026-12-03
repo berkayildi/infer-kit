@@ -1,0 +1,123 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A new push cancels an old PR run; main runs finish, so each commit gets its image
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # PyPI torch on Linux pulls CUDA wheels; the CPU wheels are much smaller
+  UV_TORCH_BACKEND: cpu
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - run: make setup
+      - run: make lint
+      - run: make test
+      - run: make tf-check
+
+  e2e:
+    needs: test
+    # The baseline holds only for this runner type
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - uses: helm/kind-action@v1
+        with:
+          version: v0.33.0
+          install_only: true
+      - uses: grafana/setup-k6-action@v1
+        with:
+          k6-version: 2.4.0
+
+      # Ray needs about 2.3 GiB more and a 4.5 GB image; the e2e test covers the plain Deployment
+      - name: Start the stack
+        run: make up RAY=false
+
+      - name: Predict a forged sample
+        run: |
+          curl -sf -F file=@loadtest/samples/forged.jpg localhost:8080/predict | tee /dev/stderr \
+            | jq -e '.label == "forged"'
+
+      # The base branch baseline wins, so a PR can not change the numbers it must meet
+      - name: Select the baseline
+        run: |
+          mkdir -p build
+          cp loadtest/baseline.json build/baseline.json 2>/dev/null || true
+          if [ -n "$GITHUB_BASE_REF" ]; then
+            git fetch -q --depth 1 origin "$GITHUB_BASE_REF"
+            git show FETCH_HEAD:loadtest/baseline.json > build/base.json 2>/dev/null \
+              && mv build/base.json build/baseline.json || true
+          fi
+          cat build/baseline.json 2>/dev/null || echo "No baseline"
+
+      - name: Performance gate
+        run: make perf-gate BASELINE=build/baseline.json
+
+      - name: Upload k6 summaries
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: k6-summaries
+          path: build/perf/
+          if-no-files-found: ignore
+
+      - name: Show cluster state
+        if: failure()
+        run: |
+          kubectl --context kind-infer-kit get pods -A
+          kubectl --context kind-infer-kit -n infer-kit describe pods
+          kubectl --context kind-infer-kit -n infer-kit logs deployment/infer-kit --tail=100
+
+  # Only this job can write packages, and only on main after the e2e test and the gate pass
+  push:
+    needs: e2e
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE_REPO: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: make fetch-model
+      - run: make docker-build
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Push the image to GHCR
+        run: |
+          for tag in "sha-${GITHUB_SHA::7}" main; do
+            docker tag infer-kit:dev "$IMAGE_REPO:$tag"
+            docker push "$IMAGE_REPO:$tag"
+          done

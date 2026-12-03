@@ -22,6 +22,7 @@ export default function () {
   });
   check(res, {
     "status is 200": (r) => r.status === 200,
-    "label is forged": (r) => r.status === 200 && r.json("label") === "forged",
+    // Counts only wrong labels; the status check counts failed requests
+    "label is forged": (r) => r.status !== 200 || r.json("label") === "forged",
   });
 }

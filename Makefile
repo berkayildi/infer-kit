@@ -1,4 +1,4 @@
-.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run up down cluster-up cluster-down images deploy ray-wait tf-check load-test clean
+.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run up down cluster-up cluster-down images deploy ray-wait tf-check load-test perf-run perf-gate baseline clean
 
 VENV := .venv
 BIN := $(VENV)/bin
@@ -18,6 +18,12 @@ RAY_ENABLED := $(if $(filter true,$(RAY)),true,false)
 TAG_OF = docker image inspect --format '{{json .RootFS.Layers}} {{json .Config}}' $(1) | shasum -a 256 | cut -c1-12
 # Must match server.port in the config
 PORT ?= 8000
+# Gate load: the baseline holds only for this load and the CI runner type
+GATE_VUS ?= 4
+GATE_DURATION ?= 60s
+GATE_RUNS ?= 3
+BASELINE ?= loadtest/baseline.json
+PERF := build/perf
 
 setup:
 	uv venv -p 3.12 --python-preference only-managed $(VENV)
@@ -136,6 +142,33 @@ ray-wait:
 
 load-test:
 	k6 run loadtest/predict.js
+
+# HPA scaling between runs changes throughput, so the gate pins 1 pod
+# The restore value comes from hpa.yaml, so an interrupted run can not leave max 1 for good
+# One short warm-up run, then GATE_RUNS runs; the gate takes the median
+perf-run:
+	rm -rf $(PERF) && mkdir -p $(PERF)
+	set -e; k="kubectl --context $(KUBE_CONTEXT) -n infer-kit"; \
+	max=$$(awk '/maxReplicas:/ {print $$2}' deploy/k8s/hpa.yaml); \
+	restore="$$k patch hpa infer-kit -p '{\"spec\":{\"maxReplicas\":'$$max'}}' >/dev/null"; \
+	trap "$$restore" EXIT; trap "$$restore; exit 130" INT TERM; \
+	$$k patch hpa infer-kit -p '{"spec":{"maxReplicas":1}}' >/dev/null; \
+	$$k wait deployment/infer-kit --for=jsonpath='{.status.replicas}'=1 --timeout=180s; \
+	k6 run -q -e VUS=$(GATE_VUS) -e DURATION=15s loadtest/predict.js >/dev/null; \
+	for i in $$(seq $(GATE_RUNS)); do \
+		k6 run -q -e VUS=$(GATE_VUS) -e DURATION=$(GATE_DURATION) \
+			--summary-export $(PERF)/run-$$i.json loadtest/predict.js; \
+	done
+
+GATE_ARGS = --baseline $(BASELINE) --vus $(GATE_VUS) --duration $(GATE_DURATION)
+
+perf-gate: perf-run
+	python3 scripts/perf_gate.py $(GATE_ARGS) \
+		$(if $(GITHUB_STEP_SUMMARY),--markdown $(GITHUB_STEP_SUMMARY)) $(PERF)/run-*.json
+
+# Run only on the CI runner type; numbers from another host make the gate wrong
+baseline: perf-run
+	python3 scripts/perf_gate.py $(GATE_ARGS) --write-baseline $(PERF)/run-*.json
 
 tf-check:
 	terraform -chdir=$(TF) fmt -check -recursive
