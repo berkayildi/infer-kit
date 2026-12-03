@@ -180,6 +180,7 @@ base-image: $(MODEL).pt
 
 # Runner CPUs differ between hosts, so base and head run on one host, each with its own spec and script
 # Order is base head, head base, ... so a steady drift in the job hits both images the same
+# A 2-CPU runner has no room for a surge pod at 500m, so swaps stop the old pod first
 perf-gate: base-image
 	mkdir -p $(PERF)/base $(PERF)/head && rm -f $(PERF)/base/run-*.json $(PERF)/head/run-*.json
 	set -e; k="kubectl --context $(KUBE_CONTEXT) -n infer-kit"; \
@@ -188,9 +189,15 @@ perf-gate: base-image
 	swap() { m=$$(sed "s|image: infer-kit:dev|image: $$2|" $$1/deploy/k8s/deployment.yaml); \
 		case "$$m" in *"image: $$2"*) ;; *) echo "No image placeholder in $$1"; exit 1;; esac; \
 		echo "$$m" | $$k apply -f - >/dev/null; \
-		$$k rollout status deployment/infer-kit --timeout=300s; cur=$$2; }; \
-	done_() { swap . $$head; git worktree remove --force build/base; }; \
+		$$k rollout status deployment/infer-kit --timeout=300s \
+			|| { $$k get pods -o wide; $$k get events --sort-by=.lastTimestamp | tail -15; exit 1; }; \
+		cur=$$2; }; \
+	strategy=$$($$k get deployment infer-kit -o jsonpath='{.spec.strategy}'); \
+	done_() { swap . $$head; $$k patch deployment infer-kit -p "{\"spec\":{\"strategy\":$$strategy}}" \
+		>/dev/null; git worktree remove --force build/base; }; \
 	trap done_ EXIT; trap 'done_; exit 130' INT TERM; \
+	$$k patch deployment infer-kit \
+		-p '{"spec":{"strategy":{"rollingUpdate":{"maxSurge":0,"maxUnavailable":1}}}}' >/dev/null; \
 	kind load docker-image $(BASE_IMAGE) --name $(CLUSTER); \
 	cur=$$head; \
 	for i in $$(seq $(GATE_RUNS)); do \
