@@ -36,13 +36,17 @@ jobs:
 
   e2e:
     needs: test
-    # The baseline holds only for this runner type
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       GH_TOKEN: ${{ github.token }}
+      # A PR merge commit has the base branch as HEAD^1; a push to main compares with the old tip
+      BASE_REF: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
     steps:
+      # Full history, so the base commit of a push with many commits is present
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: 1.17.2
@@ -64,20 +68,26 @@ jobs:
           curl -sf -F file=@loadtest/samples/forged.jpg localhost:8080/predict | tee /dev/stderr \
             | jq -e '.label == "forged"'
 
-      # The base branch baseline wins, so a PR can not change the numbers it must meet
-      - name: Select the baseline
+      # Runner CPUs differ between jobs; the gate measures base and head on this one
+      - name: Show the runner CPU
+        run: lscpu | grep -E '^(Model name|CPU\(s\)):'
+
+      # The base config wins, so a PR can not loosen its own limits
+      - name: Select the gate config
         run: |
           mkdir -p build
-          cp loadtest/baseline.json build/baseline.json 2>/dev/null || true
-          if [ -n "$GITHUB_BASE_REF" ]; then
-            git fetch -q --depth 1 origin "$GITHUB_BASE_REF"
-            git show FETCH_HEAD:loadtest/baseline.json > build/base.json 2>/dev/null \
-              && mv build/base.json build/baseline.json || true
+          if git cat-file -e "$BASE_REF:loadtest/gate.json" 2>/dev/null; then
+            git show "$BASE_REF:loadtest/gate.json" > build/gate.json
+            echo "Gate config from base $BASE_REF"
+          else
+            git rev-parse --verify -q "$BASE_REF^{commit}" >/dev/null || exit 1
+            cp loadtest/gate.json build/gate.json
+            echo "::warning::Base $BASE_REF has no loadtest/gate.json; using the head config"
           fi
-          cat build/baseline.json 2>/dev/null || echo "No baseline"
+          cat build/gate.json
 
       - name: Performance gate
-        run: make perf-gate BASELINE=build/baseline.json
+        run: make perf-gate BASE_REF="$BASE_REF" GATE_CONFIG=build/gate.json
 
       - name: Upload k6 summaries
         if: always()
