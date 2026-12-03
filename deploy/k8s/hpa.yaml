@@ -2,6 +2,9 @@ apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
   name: infer-kit
+  namespace: infer-kit
+  labels:
+    app.kubernetes.io/name: infer-kit
 spec:
   scaleTargetRef:
     apiVersion: apps/v1

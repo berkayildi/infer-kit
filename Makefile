@@ -1,4 +1,4 @@
-.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run cluster-up cluster-down k8s-deploy monitoring-up ray-up ray-deploy load-test clean
+.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run up down cluster-up cluster-down images deploy ray-wait tf-check load-test clean
 
 VENV := .venv
 BIN := $(VENV)/bin
@@ -6,11 +6,16 @@ IMAGE ?= infer-kit:dev
 RAY_IMAGE ?= infer-kit-ray:dev
 MODEL := models/sidtd_resnet18
 MODEL_TAG ?= model-sidtd-v1
+MODEL_REPO ?= berkayildi/infer-kit
 CLUSTER ?= infer-kit
 KUBE_CONTEXT := kind-$(CLUSTER)
-METRICS_SERVER_CHART := 3.14.0
-KPS_CHART := 94.2.2
-KUBERAY_CHART := 1.8.0
+TF := deploy/terraform
+# false skips KubeRay and the RayService, about 2.3 GiB less memory
+RAY ?= true
+# Shell checks and Terraform must read the same value
+RAY_ENABLED := $(if $(filter true,$(RAY)),true,false)
+# Content tag from layers and config; .Id changes on each build with the containerd image store
+TAG_OF = docker image inspect --format '{{json .RootFS.Layers}} {{json .Config}}' $(1) | shasum -a 256 | cut -c1-12
 # Must match server.port in the config
 PORT ?= 8000
 
@@ -39,7 +44,7 @@ train:
 # Downloads to build/fetch and moves the weights into models/ only after the sha256 check
 fetch-model:
 	mkdir -p build/fetch
-	gh release download $(MODEL_TAG) --pattern sidtd_resnet18.pt --dir build/fetch --clobber
+	gh release download $(MODEL_TAG) --repo $(MODEL_REPO) --pattern sidtd_resnet18.pt --dir build/fetch --clobber
 	python3 scripts/verify_model.py $(MODEL).json build/fetch/sidtd_resnet18.pt
 	mv build/fetch/sidtd_resnet18.pt $(MODEL).pt
 
@@ -56,66 +61,74 @@ docker-build:
 docker-run:
 	docker run --rm -p $(PORT):$(PORT) $(IMAGE)
 
-# kind has no metrics API; the HPA needs metrics-server
-cluster-up:
-	kind create cluster --name $(CLUSTER) --config deploy/kind/cluster.yaml
-	helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/ --force-update
-	helm upgrade --install metrics-server metrics-server/metrics-server --version $(METRICS_SERVER_CHART) \
-		--kube-context $(KUBE_CONTEXT) --namespace kube-system \
-		--set 'args={--kubelet-insecure-tls}' --wait
+# Full stack from a fresh clone: cluster, images, then everything in the cluster through Terraform
+# The NodePort can lag the Ready condition by a few seconds, so up polls /health
+up: deploy
+	curl -sf -o /dev/null --retry 30 --retry-all-errors --retry-delay 2 localhost:8080/health
+	if [ $(RAY_ENABLED) = true ]; then \
+		curl -sf -o /dev/null --retry 30 --retry-all-errors --retry-delay 2 localhost:8081/health; fi
 
+down: cluster-down
+
+$(MODEL).pt:
+	$(MAKE) fetch-model
+
+# Idempotent; Terraform installs metrics-server and the rest
+cluster-up:
+	kind get clusters | grep -qx $(CLUSTER) \
+		|| kind create cluster --name $(CLUSTER) --config deploy/kind/cluster.yaml
+	@for port in 30080 30030 30081; do \
+		docker port $(CLUSTER)-control-plane $$port >/dev/null 2>&1 \
+		|| { echo "Cluster has no port $$port; run: make down up"; exit 1; }; \
+	done
+
+# The state holds only objects in the cluster, so it goes with the cluster
 cluster-down:
 	kind delete cluster --name $(CLUSTER)
+	rm -f $(TF)/terraform.tfstate $(TF)/terraform.tfstate.backup
 
-# Pinned to the kind context, so a deploy never reaches another cluster
-k8s-deploy: docker-build
-	kind load docker-image $(IMAGE) --name $(CLUSTER)
-	kubectl --context $(KUBE_CONTEXT) kustomize deploy/k8s \
-		| sed 's|image: infer-kit:dev|image: $(IMAGE)|' \
-		| kubectl --context $(KUBE_CONTEXT) apply -f -
-	kubectl --context $(KUBE_CONTEXT) -n infer-kit rollout restart deployment/infer-kit
-	kubectl --context $(KUBE_CONTEXT) -n infer-kit rollout status deployment/infer-kit --timeout=180s
-
-# Prometheus, Grafana (localhost:3000, admin / infer-kit), node exporter and the infer-kit dashboard
-monitoring-up:
-	@docker port $(CLUSTER)-control-plane 30030 >/dev/null 2>&1 \
-		|| { echo "Cluster has no Grafana port; run: make cluster-down cluster-up"; exit 1; }
-	helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
-	helm upgrade --install monitoring prometheus-community/kube-prometheus-stack --version $(KPS_CHART) \
-		--kube-context $(KUBE_CONTEXT) --namespace monitoring --create-namespace \
-		-f deploy/monitoring/values.yaml --wait --timeout 10m
-	kubectl --context $(KUBE_CONTEXT) create namespace infer-kit --dry-run=client -o yaml \
-		| kubectl --context $(KUBE_CONTEXT) apply -f -
-	kubectl --context $(KUBE_CONTEXT) apply -k deploy/monitoring
-
-# KubeRay operator; it owns the RayService CRD
-ray-up:
-	helm repo add kuberay https://ray-project.github.io/kuberay-helm/ --force-update
-	helm upgrade --install kuberay-operator kuberay/kuberay-operator --version $(KUBERAY_CHART) \
-		--kube-context $(KUBE_CONTEXT) --namespace kuberay --create-namespace --wait
-
-# Ray Serve on localhost:8081; the plain Deployment stays on localhost:8080
-# Tags the image by its ID, so each new build changes the RayService and KubeRay rolls it out
-# A rollout runs two Ray clusters (~2.3 GiB each) until the old one is deleted; wait between runs
-ray-deploy:
-	@docker port $(CLUSTER)-control-plane 30081 >/dev/null 2>&1 \
-		|| { echo "Cluster has no Ray Serve port; run: make cluster-down cluster-up"; exit 1; }
+images: $(MODEL).pt
 	python3 scripts/verify_model.py $(MODEL).json $(MODEL).pt
-	docker build -f Dockerfile.ray -t $(RAY_IMAGE) .
-	kubectl --context $(KUBE_CONTEXT) create namespace infer-kit --dry-run=client -o yaml \
-		| kubectl --context $(KUBE_CONTEXT) apply -f -
-	# One shell, so the tag comes from the image just built
+	docker build -t $(IMAGE) .
+	if [ $(RAY_ENABLED) = true ]; then docker build -f Dockerfile.ray -t $(RAY_IMAGE) .; fi
+
+# Tags each image by content, so only a changed image changes the manifests and rolls out
+# A Ray rollout runs two Ray clusters (~2.3 GiB each) until the old one is deleted; wait between runs
+# A cluster deployed without this state would make every create fail, so deploy stops first
+deploy: cluster-up images
 	set -e; \
-	tag=infer-kit-ray:$$(docker inspect --format '{{.Id}}' $(RAY_IMAGE) | cut -c8-19); \
-	docker tag $(RAY_IMAGE) $$tag; \
-	kind load docker-image $$tag --name $(CLUSTER); \
-	sed "s|image: infer-kit-ray:dev|image: $$tag|" deploy/ray/rayservice.yaml \
-		| kubectl --context $(KUBE_CONTEXT) apply -f -; \
+	if [ ! -f $(TF)/terraform.tfstate ] \
+		&& kubectl --context $(KUBE_CONTEXT) get namespace infer-kit >/dev/null 2>&1; then \
+		echo "Cluster has objects but no Terraform state; run: make down up"; exit 1; \
+	fi; \
+	kubeconfig=$${KUBECONFIG:-$$HOME/.kube/config}; \
+	api=infer-kit:$$($(call TAG_OF,$(IMAGE))); \
+	docker tag $(IMAGE) $$api; \
+	kind load docker-image $$api --name $(CLUSTER); \
+	ray=$(RAY_IMAGE); \
+	if [ $(RAY_ENABLED) = true ]; then \
+		ray=infer-kit-ray:$$($(call TAG_OF,$(RAY_IMAGE))); \
+		docker tag $(RAY_IMAGE) $$ray; \
+		kind load docker-image $$ray --name $(CLUSTER); \
+	fi; \
+	terraform -chdir=$(TF) init -input=false; \
+	terraform -chdir=$(TF) apply -input=false -auto-approve \
+		-var kubeconfig=$${kubeconfig%%:*} -var kube_context=$(KUBE_CONTEXT) \
+		-var image=$$api -var ray_image=$$ray -var ray_enabled=$(RAY_ENABLED); \
+	scripts/prune-images.sh $(CLUSTER) $$api $$ray
+	if [ $(RAY_ENABLED) = true ]; then $(MAKE) ray-wait; fi
+
+# Helm does not wait for custom resources; Ready alone passes while the old Ray cluster still serves
+# KubeRay can raise the generation itself on create, so the first wait is >= and not =
+ray-wait:
+	set -e; \
 	gen=$$(kubectl --context $(KUBE_CONTEXT) -n infer-kit get rayservice/infer-kit-ray \
 		-o jsonpath='{.metadata.generation}'); \
-	kubectl --context $(KUBE_CONTEXT) -n infer-kit wait rayservice/infer-kit-ray \
-		--for=jsonpath='{.status.observedGeneration}'=$$gen --timeout=60s
-	# Ready alone passes while the old cluster still serves, so wait for the upgrade too
+	for i in $$(seq 120); do \
+		obs=$$(kubectl --context $(KUBE_CONTEXT) -n infer-kit get rayservice/infer-kit-ray \
+			-o jsonpath='{.status.observedGeneration}'); \
+		[ "$${obs:-0}" -ge "$$gen" ] && exit 0; sleep 5; \
+	done; echo "RayService did not observe generation $$gen"; exit 1
 	kubectl --context $(KUBE_CONTEXT) -n infer-kit wait rayservice/infer-kit-ray \
 		--for=condition=UpgradeInProgress=false --timeout=600s
 	kubectl --context $(KUBE_CONTEXT) -n infer-kit wait rayservice/infer-kit-ray \
@@ -123,6 +136,11 @@ ray-deploy:
 
 load-test:
 	k6 run loadtest/predict.js
+
+tf-check:
+	terraform -chdir=$(TF) fmt -check -recursive
+	terraform -chdir=$(TF) init -input=false -backend=false
+	terraform -chdir=$(TF) validate
 
 clean:
 	rm -rf $(VENV) dist/ build/ .pytest_cache/ .ruff_cache/

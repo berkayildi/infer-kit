@@ -151,4 +151,4 @@ The memory limit in `deploy/k8s/deployment.yaml` is now 512 Mi.
 ## Notes
 
 - `memory.current` includes page cache (`file`). The OOM killer acts on memory that it cannot reclaim, so check `anon`.
-- After `make k8s-deploy IMAGE=<tag>`, later `kubectl rollout restart` commands keep that tag. Check the image with `k get deploy infer-kit -o jsonpath='{..image}'` before a test.
+- A manual `kubectl set image` stays until the image content changes. `make up` with an unchanged image does not reset it. Check the image with `k get deploy infer-kit -o jsonpath='{..image}'` before a test.
