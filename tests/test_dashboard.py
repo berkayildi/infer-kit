@@ -12,7 +12,6 @@ ROOT = Path(__file__).resolve().parent.parent
 DASHBOARD = ROOT / "deploy/monitoring/dashboards/infer-kit.json"
 SERVICE = ROOT / "deploy/k8s/service.yaml"
 SERVICE_MONITOR = ROOT / "deploy/monitoring/servicemonitor.yaml"
-KUSTOMIZATION = ROOT / "deploy/k8s/kustomization.yaml"
 
 
 def _exprs() -> list[str]:
@@ -49,10 +48,9 @@ def test_service_monitor_targets_service_port():
 
 
 def test_service_monitor_selects_service():
-    kustomization = yaml.safe_load(KUSTOMIZATION.read_text())
-    labels = dict(yaml.safe_load(SERVICE.read_text())["metadata"].get("labels") or {})
-    # kustomize adds these labels to every resource it renders
-    for entry in kustomization.get("labels", []):
-        labels.update(entry["pairs"])
-    selector = yaml.safe_load(SERVICE_MONITOR.read_text())["spec"]["selector"]["matchLabels"]
+    service = yaml.safe_load(SERVICE.read_text())
+    monitor = yaml.safe_load(SERVICE_MONITOR.read_text())
+    labels = service["metadata"]["labels"]
+    selector = monitor["spec"]["selector"]["matchLabels"]
     assert selector.items() <= labels.items()
+    assert monitor["metadata"]["namespace"] == service["metadata"]["namespace"]

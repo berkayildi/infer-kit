@@ -1,0 +1,4 @@
+apiVersion: v2
+name: manifests
+description: Applies raw manifests from values; custom resources need no CRD at plan time.
+version: 0.1.0
