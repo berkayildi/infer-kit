@@ -1,4 +1,4 @@
-.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run up down cluster-up cluster-down images deploy ray-wait tf-check load-test perf-run perf-gate baseline clean
+.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run up down cluster-up cluster-down images deploy ray-wait tf-check load-test perf-run base-image perf-gate clean
 
 VENV := .venv
 BIN := $(VENV)/bin
@@ -18,12 +18,16 @@ RAY_ENABLED := $(if $(filter true,$(RAY)),true,false)
 TAG_OF = docker image inspect --format '{{json .RootFS.Layers}} {{json .Config}}' $(1) | shasum -a 256 | cut -c1-12
 # Must match server.port in the config
 PORT ?= 8000
-# Gate load: the baseline holds only for this load and the CI runner type
+# Gate load; must match the load in GATE_CONFIG
 GATE_VUS ?= 4
 GATE_DURATION ?= 60s
 GATE_RUNS ?= 3
-BASELINE ?= loadtest/baseline.json
-PERF := build/perf
+GATE_CONFIG ?= loadtest/gate.json
+# The gate compares the deployed image with an image built from BASE_REF on the same host
+BASE_REF ?= origin/main
+BASE_IMAGE ?= infer-kit:base
+PERF ?= build/perf
+SRC ?= .
 
 setup:
 	uv venv -p 3.12 --python-preference only-managed $(VENV)
@@ -143,32 +147,75 @@ ray-wait:
 load-test:
 	k6 run loadtest/predict.js
 
-# HPA scaling between runs changes throughput, so the gate pins 1 pod
+# HPA scaling between runs changes throughput, so the gate pins 1 pod and waits for old pods to go
 # The restore value comes from hpa.yaml, so an interrupted run can not leave max 1 for good
-# One short warm-up run, then GATE_RUNS runs; the gate takes the median
+# One short warm-up run, then one run per id in RUN_IDS; SRC is the tree of the k6 script
 perf-run:
-	rm -rf $(PERF) && mkdir -p $(PERF)
+	mkdir -p $(PERF)
 	set -e; k="kubectl --context $(KUBE_CONTEXT) -n infer-kit"; \
 	max=$$(awk '/maxReplicas:/ {print $$2}' deploy/k8s/hpa.yaml); \
 	restore="$$k patch hpa infer-kit -p '{\"spec\":{\"maxReplicas\":'$$max'}}' >/dev/null"; \
 	trap "$$restore" EXIT; trap "$$restore; exit 130" INT TERM; \
 	$$k patch hpa infer-kit -p '{"spec":{"maxReplicas":1}}' >/dev/null; \
-	$$k wait deployment/infer-kit --for=jsonpath='{.status.replicas}'=1 --timeout=180s; \
-	k6 run -q -e VUS=$(GATE_VUS) -e DURATION=15s loadtest/predict.js >/dev/null; \
-	for i in $$(seq $(GATE_RUNS)); do \
+	pods="$$k get pods -l app.kubernetes.io/component=api --no-headers \
+		--field-selector=status.phase!=Failed,status.phase!=Succeeded"; \
+	for i in $$(seq 90); do [ "$$($$pods | wc -l)" -eq 1 ] && break; sleep 2; done; \
+	[ "$$($$pods | wc -l)" -eq 1 ] || { echo "Terminating pods still get traffic"; exit 1; }; \
+	k6 run -q -e VUS=$(GATE_VUS) -e DURATION=15s $(SRC)/loadtest/predict.js >/dev/null; \
+	for i in $(or $(RUN_IDS),$$(seq $(GATE_RUNS))); do \
 		k6 run -q -e VUS=$(GATE_VUS) -e DURATION=$(GATE_DURATION) \
-			--summary-export $(PERF)/run-$$i.json loadtest/predict.js; \
+			--summary-export $(PERF)/run-$$i.json $(SRC)/loadtest/predict.js; \
 	done
 
-GATE_ARGS = --baseline $(BASELINE) --vus $(GATE_VUS) --duration $(GATE_DURATION)
+# Leaves the base tree in build/base; perf-gate deploys and loads it from there, then removes it
+# Weights come from this checkout when the base expects the same file, else from the base release
+base-image: $(MODEL).pt
+	git worktree remove --force build/base 2>/dev/null || true
+	git worktree prune
+	git worktree add --detach build/base $(BASE_REF)
+	if python3 scripts/verify_model.py build/base/$(MODEL).json $(MODEL).pt; then \
+		cp $(MODEL).pt build/base/$(MODEL).pt; \
+	else $(MAKE) -C build/base fetch-model; fi
+	docker build -t $(BASE_IMAGE) build/base
 
-perf-gate: perf-run
-	python3 scripts/perf_gate.py $(GATE_ARGS) \
-		$(if $(GITHUB_STEP_SUMMARY),--markdown $(GITHUB_STEP_SUMMARY)) $(PERF)/run-*.json
-
-# Run only on the CI runner type; numbers from another host make the gate wrong
-baseline: perf-run
-	python3 scripts/perf_gate.py $(GATE_ARGS) --write-baseline $(PERF)/run-*.json
+# Runner CPUs differ between hosts, so base and head run on one host, each with its own spec and script
+# Order is base head, head base, ... so a steady drift in the job hits both images the same
+# A 2-CPU runner has no room for a surge pod at 500m, so swaps stop the old pod first
+perf-gate: base-image
+	mkdir -p $(PERF)/base $(PERF)/head && rm -f $(PERF)/base/run-*.json $(PERF)/head/run-*.json
+	set -e; k="kubectl --context $(KUBE_CONTEXT) -n infer-kit"; \
+	head=$$($$k get deployment infer-kit -o jsonpath='{.spec.template.spec.containers[0].image}'); \
+	[ "$$head" != "$(BASE_IMAGE)" ] || { echo "Deployment runs $(BASE_IMAGE); run make deploy"; exit 1; }; \
+	swap() { m=$$(sed "s|image: infer-kit:dev|image: $$2|" $$1/deploy/k8s/deployment.yaml); \
+		case "$$m" in *"image: $$2"*) ;; *) echo "No image placeholder in $$1"; exit 1;; esac; \
+		echo "$$m" | $$k apply -f - >/dev/null; \
+		$$k rollout status deployment/infer-kit --timeout=300s \
+			|| { $$k get pods -o wide; $$k get events --sort-by=.lastTimestamp | tail -15; exit 1; }; \
+		cur=$$2; }; \
+	strategy=$$($$k get deployment infer-kit -o jsonpath='{.spec.strategy}'); \
+	done_() { swap . $$head; $$k patch deployment infer-kit -p "{\"spec\":{\"strategy\":$$strategy}}" \
+		>/dev/null; git worktree remove --force build/base; }; \
+	trap done_ EXIT; trap 'done_; exit 130' INT TERM; \
+	$$k patch deployment infer-kit \
+		-p '{"spec":{"strategy":{"rollingUpdate":{"maxSurge":0,"maxUnavailable":1}}}}' >/dev/null; \
+	kind load docker-image $(BASE_IMAGE) --name $(CLUSTER); \
+	cur=$$head; \
+	for i in $$(seq $(GATE_RUNS)); do \
+		order="base head"; [ $$((i % 2)) -eq 1 ] || order="head base"; \
+		for side in $$order; do \
+			if [ $$side = base ]; then \
+				[ "$$cur" = "$(BASE_IMAGE)" ] || swap build/base $(BASE_IMAGE); \
+				$(MAKE) perf-run SRC=build/base PERF=$(PERF)/base RUN_IDS=$$i; \
+			else \
+				[ "$$cur" = "$$head" ] || swap . $$head; \
+				$(MAKE) perf-run SRC=. PERF=$(PERF)/head RUN_IDS=$$i; \
+			fi; \
+		done; \
+	done; \
+	python3 scripts/perf_gate.py --config $(GATE_CONFIG) \
+		--vus $(GATE_VUS) --duration $(GATE_DURATION) \
+		$(if $(GITHUB_STEP_SUMMARY),--markdown $(GITHUB_STEP_SUMMARY)) \
+		--base $(PERF)/base/run-*.json --head $(PERF)/head/run-*.json
 
 tf-check:
 	terraform -chdir=$(TF) fmt -check -recursive
