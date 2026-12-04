@@ -9,6 +9,12 @@ import yaml
 from torchvision import models
 
 SUPPORTED_MODELS = {"resnet18": 1000}
+# Env vars that override server keys, so one image runs with other batch settings
+SERVER_ENV = {
+    "max_pending": "INFER_KIT_MAX_PENDING",
+    "max_batch_size": "INFER_KIT_MAX_BATCH_SIZE",
+    "batch_wait_ms": "INFER_KIT_BATCH_WAIT_MS",
+}
 
 
 class ConfigError(ValueError):
@@ -33,6 +39,9 @@ class ServerConfig:
     port: int = 8000
     max_upload_bytes: int = 10 * 1024 * 1024
     max_pending: int = 8
+    # 1 runs one image per forward pass; more groups queued requests into one pass
+    max_batch_size: int = 1
+    batch_wait_ms: float = 0
 
 
 @dataclass(frozen=True)
@@ -67,6 +76,30 @@ def _validate_checkpoint(model: ModelConfig) -> None:
     labels = model.labels
     if not labels or not all(isinstance(label, str) and label for label in labels):
         raise ConfigError("model.labels must be a non-empty list of strings")
+
+
+def _server_env(server_raw: dict) -> dict:
+    server_raw = dict(server_raw)
+    for key, name in SERVER_ENV.items():
+        value = os.environ.get(name)
+        if value is None:
+            continue
+        try:
+            server_raw[key] = float(value) if key == "batch_wait_ms" else int(value)
+        except ValueError as exc:
+            raise ConfigError(f"{name} must be a number") from exc
+    return server_raw
+
+
+def _validate_server(server: ServerConfig) -> None:
+    _positive_int(server.max_upload_bytes, "server.max_upload_bytes")
+    _positive_int(server.max_pending, "server.max_pending")
+    _positive_int(server.max_batch_size, "server.max_batch_size")
+    if server.max_batch_size > server.max_pending:
+        raise ConfigError("server.max_batch_size must be <= server.max_pending")
+    wait = server.batch_wait_ms
+    if isinstance(wait, bool) or not isinstance(wait, int | float) or not 0 <= wait <= 1000:
+        raise ConfigError("server.batch_wait_ms must be a number from 0 to 1000")
 
 
 def _num_classes(model: ModelConfig) -> int:
@@ -115,10 +148,9 @@ def load_config(path: str | Path) -> Config:
         model_raw["checkpoint"] = os.path.normpath(path.parent / checkpoint)
     try:
         model = ModelConfig(**model_raw)
-        server = ServerConfig(**_section(raw, "server"))
+        server = ServerConfig(**_server_env(_section(raw, "server")))
     except TypeError as exc:
         raise ConfigError(f"invalid config keys: {exc}") from exc
     _validate_model(model)
-    _positive_int(server.max_upload_bytes, "server.max_upload_bytes")
-    _positive_int(server.max_pending, "server.max_pending")
+    _validate_server(server)
     return Config(model=model, server=server)
