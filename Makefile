@@ -1,4 +1,4 @@
-.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run up down cluster-up cluster-down images deploy ray-wait tf-check load-test perf-run base-image perf-gate clean
+.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run up down cluster-up cluster-down images deploy ray-wait tf-check load-test perf-run base-image perf-gate bench bench-page clean
 
 VENV := .venv
 BIN := $(VENV)/bin
@@ -216,6 +216,14 @@ perf-gate: base-image
 		--vus $(GATE_VUS) --duration $(GATE_DURATION) \
 		$(if $(GITHUB_STEP_SUMMARY),--markdown $(GITHUB_STEP_SUMMARY)) \
 		--base $(PERF)/base/run-*.json --head $(PERF)/head/run-*.json
+
+# Changes replicas and batch settings on the live stack, then restores them; takes about 40 min
+bench:
+	caffeinate -i $(BIN)/python scripts/bench.py --context $(KUBE_CONTEXT)
+	$(MAKE) bench-page
+
+bench-page:
+	$(BIN)/python scripts/bench_page.py
 
 tf-check:
 	terraform -chdir=$(TF) fmt -check -recursive

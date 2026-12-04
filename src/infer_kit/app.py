@@ -85,13 +85,23 @@ def create_app(config: Config) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.predictor = Predictor(config.model)
+        app.state.predictor = Predictor(
+            config.model,
+            max_batch_size=config.server.max_batch_size,
+            batch_wait_ms=config.server.batch_wait_ms,
+        )
         logger.info(
             "model loaded: %s weights=%s checkpoint=%s labels=%s",
             config.model.name,
             config.model.weights,
             config.model.checkpoint,
             config.model.labels,
+        )
+        logger.info(
+            "batching: max_batch_size=%d batch_wait_ms=%s max_pending=%d",
+            config.server.max_batch_size,
+            config.server.batch_wait_ms,
+            config.server.max_pending,
         )
         yield
         app.state.predictor.close()
@@ -146,7 +156,9 @@ def create_app(config: Config) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except PredictorClosedError as exc:
             raise HTTPException(status_code=503, detail="shutting down") from exc
-        metrics.inference.observe(result.inference_seconds)
+        if result.batch_index == 0:
+            metrics.inference.observe(result.inference_seconds)
+            metrics.batch_size.observe(result.batch_size)
         return result.as_response()
 
     @app.get("/metrics")

@@ -137,7 +137,7 @@ model on 8 live threads: +265 MiB (+33 MiB per thread)
 
 ## 7. Fix
 
-`Predictor` runs every prediction on one dedicated thread, a `ThreadPoolExecutor` with `max_workers=1`. Server threads only wait for the result. The 33 MiB of buffers exist once, not once per server thread.
+`Predictor` runs every prediction on one dedicated inference thread. Server threads put each request on a queue and wait for the result. The 33 MiB of buffers exist once, not once per server thread.
 
 Decode, resize and the forward pass all run on this thread, one request at a time. On this deployment (1 CPU, `OMP_NUM_THREADS=1`) parallel work gives no extra throughput, and one request at a time bounds decode memory. A GPU or multi-CPU deployment must measure again, because there decode could overlap the forward pass.
 
@@ -147,6 +147,8 @@ Two limits keep the worst case inside 512 Mi:
 - `server.max_pending: 8`. Each waiting request holds its upload of up to 10 MB. Above 8 requests in flight, the pod returns `503` with `Retry-After: 1`.
 
 The memory limit in `deploy/k8s/deployment.yaml` is now 512 Mi.
+
+`server.max_batch_size` stays at 1 for this limit. Each extra image in a batch adds about 70 MiB at 384x384.
 
 ## Notes
 

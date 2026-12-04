@@ -1,8 +1,10 @@
 """Load the model and run image classification."""
 
 import io
+import queue
+import threading
 import time
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
 
 import torch
@@ -21,6 +23,9 @@ class InvalidImageError(ValueError):
 class Prediction:
     top_k: list[dict]
     inference_seconds: float
+    batch_size: int = 1
+    # 0 for the first request of a batch, so per-batch metrics count each forward pass once
+    batch_index: int = 0
 
     def as_response(self) -> dict:
         """Return the JSON body that /predict sends."""
@@ -63,10 +68,12 @@ def build_transform(config: ModelConfig) -> v2.Compose:
 
 
 class Predictor:
-    """Wrap a torchvision classifier with preprocessing and top-k output."""
+    """Wrap a torchvision classifier with preprocessing, dynamic batching and top-k output."""
 
-    def __init__(self, config: ModelConfig):
+    def __init__(self, config: ModelConfig, max_batch_size: int = 1, batch_wait_ms: float = 0):
         self.config = config
+        self.max_batch_size = max_batch_size
+        self.batch_wait = batch_wait_ms / 1000
         self.device = torch.device(config.device)
         self.transform = build_transform(config)
         if config.checkpoint:
@@ -87,7 +94,12 @@ class Predictor:
             self.labels = weights.meta["categories"] if weights else None
         self.model = self.model.eval().to(self.device)
         # One inference thread: torch keeps ~33 MiB of buffers per thread that runs the model
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inference")
+        self._queue: queue.Queue[tuple[bytes, Future] | None] = queue.Queue()
+        self._lock = threading.Lock()
+        self._closed = False
+        # Not a daemon: torch aborts the process if a daemon thread is in it at exit
+        self._thread = threading.Thread(target=self._run, name="inference")
+        self._thread.start()
 
     def _label(self, index: int) -> str:
         return self.labels[index] if self.labels else f"class_{index}"
@@ -106,28 +118,106 @@ class Predictor:
 
     def predict(self, data: bytes) -> Prediction:
         """Return the top-k labels and the forward pass time for one encoded image."""
+        future: Future = Future()
+        with self._lock:
+            if self._closed:
+                raise PredictorClosedError("predictor is closed")
+            self._queue.put((data, future))
         try:
-            return self._executor.submit(self._predict, data).result()
+            return future.result()
         except CancelledError as exc:
             raise PredictorClosedError("predictor is closed") from exc
-        except RuntimeError as exc:
-            if "after shutdown" in str(exc):
-                raise PredictorClosedError("predictor is closed") from exc
-            raise
 
     def close(self) -> None:
         """Stop the inference thread without waiting; queued predictions are cancelled."""
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item is not None:
+                    item[1].cancel()
+            self._queue.put(None)
 
-    def _predict(self, data: bytes) -> Prediction:
-        batch = self.transform(self._decode(data)).unsqueeze(0).to(self.device)
-        with torch.inference_mode():
-            start = time.perf_counter()
-            probs = torch.softmax(self.model(batch)[0], dim=0)
-            elapsed = time.perf_counter() - start
-        scores, indices = torch.topk(probs, min(self.config.top_k, probs.numel()))
-        top_k = [
-            {"label": self._label(int(i)), "score": float(s)}
-            for s, i in zip(scores.tolist(), indices.tolist(), strict=True)
-        ]
-        return Prediction(top_k=top_k, inference_seconds=elapsed)
+    def _next_batch(self) -> tuple[list[tuple[bytes, Future]], bool]:
+        """Block for one request, then take more until the batch is full or the wait ends."""
+        while True:
+            try:
+                first = self._queue.get(timeout=0.5)
+                break
+            except queue.Empty:
+                # Interpreter exit waits for this thread; a missing close() must not block it
+                if not threading.main_thread().is_alive():
+                    return [], True
+        if first is None:
+            return [], True
+        batch = [first]
+        deadline = time.monotonic() + self.batch_wait
+        while len(batch) < self.max_batch_size:
+            remaining = deadline - time.monotonic()
+            try:
+                item = (
+                    self._queue.get(timeout=remaining)
+                    if remaining > 0
+                    else self._queue.get_nowait()
+                )
+            except queue.Empty:
+                break
+            if item is None:
+                return batch, True
+            batch.append(item)
+        return batch, False
+
+    def _run(self) -> None:
+        stop = False
+        while not stop:
+            batch, stop = self._next_batch()
+            batch = [item for item in batch if item[1].set_running_or_notify_cancel()]
+            try:
+                self._predict_batch(batch)
+            except Exception as exc:
+                # The thread must live on, or every later predict() waits forever
+                for _, future in batch:
+                    if not future.done():
+                        future.set_exception(exc)
+
+    def _predict_batch(self, batch: list[tuple[bytes, Future]]) -> None:
+        tensors, futures = [], []
+        for data, future in batch:
+            try:
+                tensors.append(self.transform(self._decode(data)))
+                futures.append(future)
+            except Exception as exc:
+                future.set_exception(exc)
+        if not tensors:
+            return
+        try:
+            inputs = torch.stack(tensors).to(self.device)
+            with torch.inference_mode():
+                start = time.perf_counter()
+                probs = torch.softmax(self.model(inputs), dim=1)
+                elapsed = time.perf_counter() - start
+            scores, indices = torch.topk(probs, min(self.config.top_k, probs.shape[1]), dim=1)
+        except Exception as exc:
+            for future in futures:
+                future.set_exception(exc)
+            return
+        for index, (future, row_scores, row_indices) in enumerate(
+            zip(futures, scores.tolist(), indices.tolist(), strict=True)
+        ):
+            top_k = [
+                {"label": self._label(i), "score": s}
+                for s, i in zip(row_scores, row_indices, strict=True)
+            ]
+            future.set_result(
+                Prediction(
+                    top_k=top_k,
+                    inference_seconds=elapsed,
+                    batch_size=len(futures),
+                    batch_index=index,
+                )
+            )

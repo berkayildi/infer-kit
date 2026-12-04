@@ -167,3 +167,27 @@ def test_predict_returns_503_after_predictor_closed(client, image_bytes):
     client.app.state.predictor.close()
     response = client.post("/predict", files={"file": ("cat.jpg", image_bytes, "image/jpeg")})
     assert response.status_code == 503
+
+
+def test_batch_metrics_count_each_forward_pass_once(tmp_path, image_bytes):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi.testclient import TestClient
+
+    from infer_kit.app import create_app
+    from infer_kit.config import load_config
+
+    path = tmp_path / "batch.yaml"
+    path.write_text(
+        "model:\n  name: resnet18\n  weights: null\n  image_size: 32\n"
+        "server:\n  max_batch_size: 4\n  batch_wait_ms: 300\n"
+    )
+    files = {"file": ("cat.jpg", image_bytes, "image/jpeg")}
+    with TestClient(create_app(load_config(path))) as batch_client:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda _: batch_client.post("/predict", files=files), range(4)))
+        body = batch_client.get("/metrics").text
+    forward = float(body.split("infer_model_inference_seconds_count ")[1].split()[0])
+    images = float(body.split("infer_batch_size_sum ")[1].split()[0])
+    assert images == 4
+    assert forward < 4

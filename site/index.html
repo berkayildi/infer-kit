@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>infer-kit benchmarks</title>
+<style>
+:root { color-scheme: light dark; --fg: #1f2328; --muted: #59636e; --line: #d1d9e0;
+  --head: #f6f8fa; --best: #dafbe1; }
+@media (prefers-color-scheme: dark) { :root { --fg: #e6edf3; --muted: #9198a1; --line: #3d444d;
+  --head: #151b23; --best: #12361f; } }
+body { font: 15px/1.5 system-ui, sans-serif; color: var(--fg); max-width: 860px;
+  margin: 2rem auto; padding: 0 1rem; }
+h1 { font-size: 1.6rem; margin-bottom: 0.2rem; } h2 { font-size: 1.2rem; margin-top: 2rem; }
+p, li { color: var(--muted); }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { border-bottom: 1px solid var(--line); padding: 0.35rem 0.6rem; text-align: right; }
+th { background: var(--head); } th:first-child, td:first-child { text-align: left; }
+tr.best td { background: var(--best); }
+code { font-size: 0.9em; }
+</style>
+</head>
+<body>
+<h1>infer-kit benchmarks</h1>
+<p>ResNet18 forged ID detection (384x384, CPU) on a local kind cluster.
+Run on 2026-12-04 at commit <code>ad08a92-dirty</code>.</p>
+<h2>Plain Deployment (FastAPI, HPA)</h2><table><tr><th>Replicas</th><th>Max batch</th><th>p50 ms</th><th>p95 ms</th><th>req/s</th><th>Errors</th><th>Peak MiB</th><th>Restarts</th></tr><tr><td>1</td><td>1</td><td>1840</td><td>1866</td><td>8.67</td><td>0.00%</td><td>526</td><td>0</td></tr><tr><td>1</td><td>2</td><td>1895</td><td>1917</td><td>8.41</td><td>0.00%</td><td>405</td><td>0</td></tr><tr><td>1</td><td>4</td><td>1877</td><td>1891</td><td>8.51</td><td>0.00%</td><td>491</td><td>0</td></tr><tr><td>1</td><td>8</td><td>1844</td><td>1864</td><td>8.66</td><td>0.00%</td><td>655</td><td>0</td></tr><tr><td>2</td><td>1</td><td>937</td><td>1680</td><td>16.68</td><td>0.00%</td><td>532</td><td>0</td></tr><tr><td>2</td><td>2</td><td>969</td><td>1706</td><td>16.12</td><td>0.00%</td><td>413</td><td>0</td></tr><tr><td>2</td><td>4</td><td>969</td><td>1807</td><td>16.13</td><td>0.00%</td><td>548</td><td>0</td></tr><tr><td>2</td><td>8</td><td>982</td><td>1954</td><td>15.34</td><td>0.00%</td><td>586</td><td>0</td></tr><tr class=best><td>3</td><td>1</td><td>634</td><td>1618</td><td>21.97</td><td>0.00%</td><td>518</td><td>0</td></tr><tr><td>3</td><td>2</td><td>700</td><td>1571</td><td>21.25</td><td>0.00%</td><td>407</td><td>0</td></tr><tr><td>3</td><td>4</td><td>665</td><td>1572</td><td>20.66</td><td>0.00%</td><td>469</td><td>0</td></tr><tr><td>3</td><td>8</td><td>677</td><td>1659</td><td>20.56</td><td>0.00%</td><td>470</td><td>0</td></tr></table><h2>Ray Serve (KubeRay)</h2><table><tr><th>Replicas</th><th>Max batch</th><th>p50 ms</th><th>p95 ms</th><th>req/s</th><th>Errors</th><th>Peak MiB</th><th>Restarts</th></tr><tr><td>1</td><td>1</td><td>1934</td><td>1959</td><td>8.24</td><td>0.00%</td><td>939</td><td>0</td></tr><tr><td>1</td><td>2</td><td>2016</td><td>2041</td><td>7.92</td><td>0.00%</td><td>960</td><td>0</td></tr><tr><td>1</td><td>4</td><td>1983</td><td>2006</td><td>8.05</td><td>0.00%</td><td>1015</td><td>0</td></tr><tr><td>1</td><td>8</td><td>1959</td><td>1992</td><td>8.16</td><td>0.00%</td><td>1143</td><td>0</td></tr><tr class=best><td>2</td><td>1</td><td>1010</td><td>1362</td><td>15.66</td><td>0.00%</td><td>918</td><td>0</td></tr><tr><td>2</td><td>2</td><td>1058</td><td>1345</td><td>15.02</td><td>0.00%</td><td>982</td><td>0</td></tr><tr><td>2</td><td>4</td><td>1061</td><td>1591</td><td>14.90</td><td>0.00%</td><td>1006</td><td>0</td></tr><tr><td>2</td><td>8</td><td>1073</td><td>1626</td><td>14.71</td><td>0.00%</td><td>1180</td><td>0</td></tr></table>
+<h2>Method</h2>
+<ul>
+<li>Load: k6, 16 virtual users, one new connection per request,
+30s per run. Each row is the median of 3 runs
+after a warm-up run.</li>
+<li>Each replica has 1 CPU and 1 torch thread. Plain pods have a
+2Gi memory limit. Ray workers have 2Gi.</li>
+<li>Max batch is <code>server.max_batch_size</code>: the inference thread puts up to this many
+queued requests in one forward pass. It waits up to 5 ms to fill a
+batch.</li>
+<li>Peak MiB is the highest container working set of one replica, from Prometheus.</li>
+<li>Host: Apple M5 Pro (arm64). Docker VM: 15 CPUs,
+7.7 GiB. k6 v2.4.0.</li>
+<li>Restarts counts container restarts during the runs, such as OOM kills.</li>
+<li>Green row: highest req/s for that target.</li>
+</ul>
+<p>Source: <code>scripts/bench.py</code>, raw data: <code>bench/results.json</code>.
+Reproduce with <code>make bench</code>.</p>
+</body>
+</html>

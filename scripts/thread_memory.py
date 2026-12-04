@@ -3,6 +3,8 @@
 import sys
 import threading
 
+import torch
+
 from infer_kit.config import load_config
 from infer_kit.model import Predictor
 
@@ -40,6 +42,13 @@ def run_on_live_threads(call, data: bytes, threads: int) -> int:
     return grown
 
 
+def forward(predictor: Predictor, data: bytes) -> None:
+    """Run decode, transform and the model on the calling thread."""
+    inputs = predictor.transform(predictor._decode(data)).unsqueeze(0)
+    with torch.inference_mode():
+        predictor.model(inputs)
+
+
 def main() -> None:
     """Print the RSS growth for the raw model call and for Predictor.predict."""
     config_path = sys.argv[1] if len(sys.argv) > 1 else "/app/configs/model.yaml"
@@ -52,7 +61,7 @@ def main() -> None:
     # Fixed path first, so the raw run's freed memory does not hide its cost
     fixed = run_on_live_threads(predictor.predict, data, 8)
     print(f"Predictor.predict from 8 live threads: {fixed:+} MiB")
-    raw = run_on_live_threads(predictor._predict, data, 8)
+    raw = run_on_live_threads(lambda d: forward(predictor, d), data, 8)
     print(f"model on 8 live threads: {raw:+} MiB ({raw / 8:+.0f} MiB per thread)")
     predictor.close()
 

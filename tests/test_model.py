@@ -182,3 +182,114 @@ def test_predict_runs_every_request_on_one_thread(predictor, image_bytes):
 def test_predict_raises_invalid_image_from_worker_thread(predictor):
     with pytest.raises(InvalidImageError):
         predictor.predict(b"not an image")
+
+
+def _batching_predictor(max_batch_size, batch_wait_ms):
+    return Predictor(
+        ModelConfig(name="resnet18", weights=None, image_size=32, top_k=1),
+        max_batch_size=max_batch_size,
+        batch_wait_ms=batch_wait_ms,
+    )
+
+
+def test_batching_groups_queued_requests(image_bytes):
+    from concurrent.futures import ThreadPoolExecutor
+
+    predictor = _batching_predictor(4, 200)
+    sizes = []
+    forward = predictor.model
+
+    def tracked(inputs):
+        sizes.append(inputs.shape[0])
+        return forward(inputs)
+
+    predictor.model = tracked
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: predictor.predict(image_bytes), range(8)))
+    predictor.close()
+    assert max(sizes) == 4
+    assert sum(sizes) == 8
+    assert {r.batch_size for r in results} <= set(sizes)
+
+
+def test_batching_matches_single_image_scores(image_bytes):
+    from concurrent.futures import ThreadPoolExecutor
+
+    single = _batching_predictor(1, 0)
+    expected = single.predict(image_bytes).top_k[0]["score"]
+    batched = _batching_predictor(4, 100)
+    batched.model.load_state_dict(single.model.state_dict())
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: batched.predict(image_bytes), range(4)))
+    single.close()
+    batched.close()
+    assert max(r.batch_size for r in results) > 1
+    for result in results:
+        assert result.top_k[0]["score"] == pytest.approx(expected, abs=1e-4)
+
+
+def test_batching_fails_only_the_invalid_image(image_bytes):
+    from concurrent.futures import ThreadPoolExecutor
+
+    predictor = _batching_predictor(4, 200)
+    inputs = [image_bytes, b"not an image", image_bytes, image_bytes]
+
+    def run(data):
+        try:
+            return predictor.predict(data).batch_size
+        except InvalidImageError:
+            return "invalid"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(run, inputs))
+    predictor.close()
+    assert results.count("invalid") == 1
+    assert all(r != "invalid" for i, r in enumerate(results) if i != 1)
+
+
+def test_close_cancels_queued_requests(image_bytes):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from infer_kit.model import PredictorClosedError
+
+    predictor = _batching_predictor(1, 0)
+    started, release = threading.Event(), threading.Event()
+    forward = predictor.model
+
+    def blocked(inputs):
+        started.set()
+        release.wait(5)
+        return forward(inputs)
+
+    predictor.model = blocked
+
+    def run(_):
+        try:
+            predictor.predict(image_bytes)
+            return "ok"
+        except PredictorClosedError:
+            return "closed"
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [pool.submit(run, i) for i in range(3)]
+        started.wait(5)
+        while predictor._queue.qsize() < 2:
+            threading.Event().wait(0.01)
+        predictor.close()
+        release.set()
+        results = sorted(f.result() for f in futures)
+    assert results == ["closed", "closed", "ok"]
+    with pytest.raises(PredictorClosedError):
+        predictor.predict(image_bytes)
+
+
+def test_inference_thread_survives_an_unexpected_error(image_bytes):
+    predictor = _batching_predictor(1, 0)
+    label = predictor._label
+    predictor._label = lambda index: (_ for _ in ()).throw(IndexError("boom"))
+    with pytest.raises(IndexError):
+        predictor.predict(image_bytes)
+    predictor._label = label
+    assert predictor.predict(image_bytes).batch_size == 1
+    predictor.close()

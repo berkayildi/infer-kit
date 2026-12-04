@@ -9,6 +9,7 @@ from prometheus_client import (
     Histogram,
 )
 
+BATCH_BUCKETS = (1, 2, 4, 8, 16, 32)
 LATENCY_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0)
 
 
@@ -36,5 +37,11 @@ class Metrics:
             "infer_model_inference_seconds",
             "Model forward pass time in seconds.",
             buckets=LATENCY_BUCKETS,
+            registry=self.registry,
+        )
+        self.batch_size = Histogram(
+            "infer_batch_size",
+            "Images per model forward pass.",
+            buckets=BATCH_BUCKETS,
             registry=self.registry,
         )

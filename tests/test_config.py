@@ -147,3 +147,50 @@ def test_load_config_rejects_bad_max_pending(tmp_path):
     path.write_text("model:\n  name: resnet18\n  weights: null\nserver:\n  max_pending: 0\n")
     with pytest.raises(ConfigError):
         load_config(path)
+
+
+BASE = "model:\n  name: resnet18\n  weights: null\n"
+
+
+def test_load_config_batching_defaults_to_one_image(tmp_path):
+    path = tmp_path / "c.yaml"
+    path.write_text(BASE)
+    server = load_config(path).server
+    assert (server.max_batch_size, server.batch_wait_ms) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    "server",
+    ["max_batch_size: 0", "max_batch_size: 2.5", "batch_wait_ms: -1", "batch_wait_ms: 5000"],
+)
+def test_load_config_rejects_bad_batching(tmp_path, server):
+    path = tmp_path / "c.yaml"
+    path.write_text(BASE + f"server:\n  {server}\n")
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_env_overrides_server_batching(tmp_path, monkeypatch):
+    path = tmp_path / "c.yaml"
+    path.write_text(BASE + "server:\n  max_pending: 4\n")
+    monkeypatch.setenv("INFER_KIT_MAX_BATCH_SIZE", "8")
+    monkeypatch.setenv("INFER_KIT_BATCH_WAIT_MS", "2.5")
+    monkeypatch.setenv("INFER_KIT_MAX_PENDING", "16")
+    server = load_config(path).server
+    assert (server.max_batch_size, server.batch_wait_ms, server.max_pending) == (8, 2.5, 16)
+
+
+@pytest.mark.parametrize("value", ["eight", "0"])
+def test_env_override_is_validated(tmp_path, monkeypatch, value):
+    path = tmp_path / "c.yaml"
+    path.write_text(BASE)
+    monkeypatch.setenv("INFER_KIT_MAX_BATCH_SIZE", value)
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_load_config_rejects_batch_above_max_pending(tmp_path):
+    path = tmp_path / "c.yaml"
+    path.write_text(BASE + "server:\n  max_pending: 4\n  max_batch_size: 8\n")
+    with pytest.raises(ConfigError):
+        load_config(path)
