@@ -1,4 +1,4 @@
-.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run up down cluster-up cluster-down images deploy ray-wait tf-check load-test perf-run base-image perf-gate bench bench-page clean
+.PHONY: setup test lint format serve train fetch-model lock docker-build docker-run up down cluster-up cluster-down images deploy ray-wait tf-check load-test perf-run base-image perf-gate bench bench-page bench-op clean
 
 VENV := .venv
 BIN := $(VENV)/bin
@@ -227,6 +227,10 @@ bench:
 
 bench-page:
 	$(BIN)/python scripts/bench_page.py
+
+# C++ fused normalize vs torchvision on one thread; needs a C++ compiler
+bench-op:
+	$(BIN)/python scripts/bench_op.py
 
 tf-check:
 	terraform -chdir=$(TF) fmt -check -recursive

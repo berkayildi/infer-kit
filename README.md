@@ -167,6 +167,24 @@ Host: Apple M5 Pro, Docker with 15 CPUs and 7.7 GiB. The full table is on the [b
 
 `make bench` needs macOS for `caffeinate` and `make setup` for the venv. It takes about 40 minutes.
 
+## C++ operator
+
+`src/infer_kit/csrc/normalize.cpp` is a custom op that `torch.utils.cpp_extension` compiles on first use. It changes a uint8 CHW or NCHW image to normalized float32 in one pass. The torchvision version in the service uses 4 tensor ops and 2 image-sized buffers.
+
+`make bench-op` compares the two versions on 1 thread, like a 1-CPU pod. Each cell is the median of `torch.utils.benchmark` runs. Results go to `bench/op_results.json`.
+
+| Input | torchvision (ms) | C++ (ms) | Speedup | Max abs diff |
+| ----- | ---------------- | -------- | ------- | ------------ |
+| 1x3x224x224 | 0.041 | 0.009 | 4.48x | 7.2e-07 |
+| 1x3x384x384 | 0.101 | 0.026 | 3.86x | 7.2e-07 |
+| 8x3x384x384 | 0.757 | 0.208 | 3.64x | 7.2e-07 |
+
+Host: Apple M5 Pro, torch 2.15.0.
+
+- The C++ op is about 4x faster than torchvision.
+- The service does not use it. At 384x384, it saves 0.075 ms against a 25.4 ms forward pass on the same host.
+- The images have no C++ compiler, and a build at pod start adds time and image size for a 0.3% gain.
+
 ## Performance gate
 
 Each pull request runs `make perf-gate` in CI.
