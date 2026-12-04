@@ -19,6 +19,8 @@ dependencies = [
     "pillow>=10.0",
     "torch>=2.4",
     "torchvision>=0.19",
+    # fastapi 0.165 telemetry calls the get_logger signature that 1.46 removed
+    "opentelemetry-api<1.46",
 ]
 
 [project.optional-dependencies]
