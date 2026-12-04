@@ -151,18 +151,18 @@ make serve   # the service on port 8000 on all interfaces, no cluster
 
 | Path | Replicas | Batch | p50 (ms) | p95 (ms) | req/s |
 | ---- | -------- | ----- | -------- | -------- | ----- |
-| Plain | 1 | 1 | 1840 | 1866 | 8.7 |
-| Plain | 2 | 1 | 937 | 1680 | 16.7 |
-| Plain | 3 | 1 | 634 | 1618 | 22.0 |
-| Plain | 3 | 8 | 677 | 1659 | 20.6 |
-| Ray Serve | 1 | 1 | 1934 | 1959 | 8.2 |
-| Ray Serve | 2 | 1 | 1010 | 1362 | 15.7 |
-| Ray Serve | 2 | 8 | 1073 | 1626 | 14.7 |
+| Plain | 1 | 1 | 1857 | 1872 | 8.6 |
+| Plain | 2 | 1 | 957 | 1650 | 16.2 |
+| Plain | 3 | 1 | 659 | 1550 | 21.4 |
+| Plain | 3 | 8 | 685 | 1827 | 19.8 |
+| Ray Serve | 1 | 1 | 1982 | 2014 | 8.1 |
+| Ray Serve | 2 | 1 | 1021 | 1460 | 15.5 |
+| Ray Serve | 2 | 8 | 1133 | 1649 | 14.1 |
 
 Host: Apple M5 Pro, Docker with 15 CPUs and 7.7 GiB. The full table is on the [benchmark page](https://berkayildi.github.io/infer-kit/) and in `bench/results.json`.
 
-- Throughput scales with replicas: 8.7, 16.7 and 22.0 req/s for 1, 2 and 3 pods.
-- Ray Serve gives about 6% less throughput than the plain path at the same replica count.
+- Throughput scales with replicas: 8.6, 16.2 and 21.4 req/s for 1, 2 and 3 pods.
+- Ray Serve gives about 5% less throughput than the plain path at the same replica count.
 - Batches give no gain on 1 CPU. A forward pass on 1 CPU is already compute-bound.
 
 `make bench` needs macOS for `caffeinate` and `make setup` for the venv. It takes about 40 minutes.
