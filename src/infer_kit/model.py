@@ -54,10 +54,13 @@ def resize_transform(config: ModelConfig) -> v2.Compose:
     return v2.Compose([v2.ToImage(), *resize])
 
 
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
+
 NORMALIZE = v2.Compose(
     [
         v2.ToDtype(torch.float32, scale=True),
-        v2.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        v2.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
     ]
 )
 

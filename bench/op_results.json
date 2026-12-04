@@ -1,0 +1,32 @@
+{
+  "cpu": "Apple M5 Pro",
+  "torch": "2.15.0",
+  "threads": 1,
+  "forward_ms_384": 25.4,
+  "rows": [
+    {
+      "batch": 1,
+      "side": 224,
+      "python_ms": 0.041,
+      "cpp_ms": 0.009,
+      "speedup": 4.48,
+      "max_abs_diff": 7.152557373046875e-07
+    },
+    {
+      "batch": 1,
+      "side": 384,
+      "python_ms": 0.101,
+      "cpp_ms": 0.026,
+      "speedup": 3.86,
+      "max_abs_diff": 7.152557373046875e-07
+    },
+    {
+      "batch": 8,
+      "side": 384,
+      "python_ms": 0.757,
+      "cpp_ms": 0.208,
+      "speedup": 3.64,
+      "max_abs_diff": 7.152557373046875e-07
+    }
+  ]
+}
