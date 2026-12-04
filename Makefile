@@ -52,9 +52,12 @@ train:
 	$(BIN)/python scripts/train_sidtd.py --out build/sidtd_resnet18
 
 # Downloads to build/fetch and moves the weights into models/ only after the sha256 check
+# Public URL first, so a new user needs no gh login; gh covers a private repo
 fetch-model:
 	mkdir -p build/fetch
-	gh release download $(MODEL_TAG) --repo $(MODEL_REPO) --pattern sidtd_resnet18.pt --dir build/fetch --clobber
+	curl -fL --progress-bar -o build/fetch/sidtd_resnet18.pt \
+		https://github.com/$(MODEL_REPO)/releases/download/$(MODEL_TAG)/sidtd_resnet18.pt \
+		|| { echo "No public release; trying gh"; gh release download $(MODEL_TAG) --repo $(MODEL_REPO) --pattern sidtd_resnet18.pt --dir build/fetch --clobber; }
 	python3 scripts/verify_model.py $(MODEL).json build/fetch/sidtd_resnet18.pt
 	mv build/fetch/sidtd_resnet18.pt $(MODEL).pt
 
